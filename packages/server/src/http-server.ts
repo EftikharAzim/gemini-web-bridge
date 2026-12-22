@@ -203,6 +203,7 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
 
   const proxyRouter = createProxyRouter({
     readJsonBody: (req) => readJsonBody(req, MAX_REQUEST_BODY_BYTES),
+    isExtensionConnected: () => hub.connected,
     defaultModel: options.proxyDefaultModel,
     keepaliveMs: options.proxyKeepaliveMs,
     maxPromptChars: options.proxyMaxPromptChars,
@@ -240,7 +241,13 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const method = (req.method ?? "GET").toUpperCase();
-    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      sendError(res, new BridgeError("INVALID_REQUEST", "Malformed request URL."));
+      return;
+    }
     const pathname = parsedUrl.pathname;
 
     if (method === "GET" && pathname === "/health") {
@@ -488,7 +495,18 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
   };
 
   const server = http.createServer((req, res) => {
-    void handleRequest(req, res);
+    void handleRequest(req, res).catch((err) => {
+      if (!res.headersSent) {
+        sendError(
+          res,
+          err instanceof BridgeError
+            ? err
+            : new BridgeError("INTERNAL_ERROR", err instanceof Error ? err.message : String(err)),
+        );
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    });
   });
 
   server.on("upgrade", (req, socket, head) => {

@@ -41,7 +41,7 @@ async function withStartLock<T>(
 ): Promise<T> {
   const lockPath = resolveStartLockPath(homeDir);
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  const deadline = Date.now() + Math.max(waitMs, 6_000);
+  const deadline = Date.now() + Math.max(waitMs, 50);
   let acquired = false;
 
   while (!acquired) {
@@ -54,14 +54,21 @@ async function withStartLock<T>(
       if (code !== "EEXIST") {
         throw err;
       }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for bridge daemon startup lock (${lockPath}).`);
+      }
       try {
         const stat = fs.statSync(lockPath);
         if (Date.now() - stat.mtimeMs > START_LOCK_STALE_MS) {
           fs.unlinkSync(lockPath);
           continue;
         }
-      } catch {
-        continue;
+      } catch (statErr) {
+        const statCode = (statErr as NodeJS.ErrnoException).code;
+        if (statCode === "ENOENT") {
+          continue;
+        }
+        // Non-ENOENT errors (e.g. EPERM/EACCES/EISDIR) must back off toward the deadline.
       }
       if (Date.now() >= deadline) {
         throw new Error(`Timed out waiting for bridge daemon startup lock (${lockPath}).`);

@@ -470,6 +470,7 @@ describe("Mode B proxy routes (OpenAI Chat, OpenAI Responses, Anthropic Messages
         input: [
           { role: "user", content: "codex-call" },
           { type: "message", role: "assistant", content: [{ type: "output_text", text: "Running shell." }] },
+          { type: "reasoning", id: "rs_1", summary: [] },
           { type: "function_call", call_id: fnCall.call_id, name: "exec_cmd", arguments: fnCall.arguments },
           { type: "function_call_output", call_id: fnCall.call_id, output: "clean working tree" },
         ],
@@ -565,5 +566,104 @@ describe("Mode B proxy routes (OpenAI Chat, OpenAI Responses, Anthropic Messages
     assert.equal(authBody.error.code, "AUTH_REQUIRED");
     assert.equal(authBody.error.retryable, false);
     assert.equal(authBody.error.requires_human_action, true);
+  });
+
+  it("rejects empty/image-only prompts with HTTP 400 and disconnected streams with HTTP 503 before SSE headers", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-proxy-preflight-"));
+    const bridge = createBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      homeDir: tmpDir,
+      proxyKeepaliveMs: 100,
+    });
+    const addr = await bridge.start();
+    cleanups.push(async () => {
+      await bridge.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    // No extension connected: streaming requests must fail with HTTP 503 JSON, not HTTP 200 SSE.
+    const oai503 = await fetch(`${addr.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Auto",
+        stream: true,
+        messages: [{ role: "user", content: "Hello" }],
+      }),
+    });
+    assert.equal(oai503.status, 503);
+    assert.match(oai503.headers.get("content-type") ?? "", /application\/json/);
+
+    const resp503 = await fetch(`${addr.url}/openai/v1/responses`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Auto",
+        stream: true,
+        input: "Hello",
+      }),
+    });
+    assert.equal(resp503.status, 503);
+    assert.match(resp503.headers.get("content-type") ?? "", /application\/json/);
+
+    const ant503 = await fetch(`${addr.url}/anthropic/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Auto",
+        stream: true,
+        max_tokens: 64,
+        messages: [{ role: "user", content: "Hello" }],
+      }),
+    });
+    assert.equal(ant503.status, 503);
+    assert.match(ant503.headers.get("content-type") ?? "", /application\/json/);
+
+    // Connect extension and verify empty / image-only payloads return HTTP 400 without dispatching.
+    const ws = await connectMockExt(`ws://${addr.host}:${addr.port}/ws`, bridge.token);
+    cleanups.push(() => ws.close());
+    let dispatched = 0;
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8")) as ServerToExtensionMessage;
+      if (msg.type === "run_prompt") {
+        dispatched += 1;
+      }
+    });
+
+    const oaiEmpty = await fetch(`${addr.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Auto",
+        stream: true,
+        messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] }],
+      }),
+    });
+    assert.equal(oaiEmpty.status, 400);
+
+    const respEmpty = await fetch(`${addr.url}/openai/v1/responses`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Auto",
+        stream: true,
+        input: [{ type: "reasoning", id: "rs_only", summary: [] }],
+      }),
+    });
+    assert.equal(respEmpty.status, 400);
+
+    const antEmpty = await fetch(`${addr.url}/anthropic/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": bridge.token, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Auto",
+        stream: true,
+        max_tokens: 64,
+        messages: [{ role: "system", content: "ignored role" }],
+      }),
+    });
+    assert.equal(antEmpty.status, 400);
+    assert.equal(dispatched, 0);
   });
 });

@@ -80,6 +80,7 @@ export type BridgeTurnRunner = (args: BridgeTurnArgs) => Promise<ExtensionPrompt
 export interface ProxyDependencies {
   runTurn: BridgeTurnRunner;
   listModels: (signal?: AbortSignal) => Promise<ModelsResult>;
+  isExtensionConnected?: () => boolean;
   env: NodeJS.ProcessEnv;
   defaultModel?: string;
   keepaliveMs: number;
@@ -95,4 +96,6 @@ export interface ThreadCacheEntry {
 export interface ThreadCacheLike {
   lookup(hash: string): ThreadCacheEntry | null;
   store(hash: string, conversationId: string, turnCount: number): void;
+  invalidate(hash: string): void;
+  invalidateConversation?(conversationId: string): void;
 }

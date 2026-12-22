@@ -11,6 +11,7 @@ import type {
   UiCheckResult,
 } from "@gemini-web-bridge/shared";
 import { waitForGenerationComplete } from "./completion.js";
+import { setComposerText } from "./composer.js";
 import { extractMarkdownFromElement } from "./markdown.js";
 import {
   configureModelAndThinking,
@@ -113,70 +114,6 @@ function toSerializedError(
     error: bridgeErr.toJSON(),
     diagnostic: captureDiagnosticSnapshot(document, window.location.href, reason),
   };
-}
-
-function setComposerText(composer: Element, prompt: string): void {
-  if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
-    composer.focus();
-    const proto =
-      composer instanceof HTMLTextAreaElement
-        ? HTMLTextAreaElement.prototype
-        : HTMLInputElement.prototype;
-    const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-    if (nativeSetter) {
-      nativeSetter.call(composer, prompt);
-    } else {
-      composer.value = prompt;
-    }
-    composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
-    composer.dispatchEvent(new Event("change", { bubbles: true }));
-    return;
-  }
-
-  const el = composer as HTMLElement;
-  el.focus();
-
-  // Select existing draft content so execCommand/DOM replacement clears it cleanly.
-  const selection = window.getSelection();
-  if (selection) {
-    const range = document.createRange();
-    range.selectNodeContents(el);
-    selection.removeAllRanges();
-    selection.addRange(range);
-  }
-
-  let inserted = false;
-  try {
-    // Deprecated but still the most reliable path for Quill/Angular contenteditable editors.
-    inserted = document.execCommand("insertText", false, prompt);
-  } catch {
-    inserted = false;
-  }
-
-  if (!inserted || !(el.textContent ?? "").includes(prompt.slice(0, Math.min(24, prompt.length)))) {
-    el.innerHTML = "";
-    const lines = prompt.replace(/\r\n/g, "\n").split("\n");
-    const fragment = document.createDocumentFragment();
-    for (const line of lines) {
-      const p = document.createElement("p");
-      if (line.length === 0) {
-        p.appendChild(document.createElement("br"));
-      } else {
-        p.textContent = line;
-      }
-      fragment.appendChild(p);
-    }
-    el.appendChild(fragment);
-    el.dispatchEvent(
-      new InputEvent("input", {
-        bubbles: true,
-        cancelable: true,
-        inputType: "insertText",
-        data: prompt,
-      }),
-    );
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  }
 }
 
 async function waitForComposer(timeoutMs: number, signal: AbortSignal): Promise<Element> {

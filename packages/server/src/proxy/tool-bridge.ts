@@ -19,7 +19,6 @@ const DEFAULT_CACHE_TTL_MS = 30 * 60_000;
 
 const TOOL_CALL_OPEN = "<gwb_tool_call>";
 const TOOL_CALL_CLOSE = "</gwb_tool_call>";
-const TOOL_CALL_BLOCK_RE = /<gwb_tool_call>\s*([\s\S]*?)\s*<\/gwb_tool_call>/g;
 const TOOL_RESULT_BLOCK_RE = /<gwb_tool_result\b[^>]*>[\s\S]*?<\/gwb_tool_result>/g;
 
 // Match trailing delimiters left open in partial DOM snapshots while streaming plain text.
@@ -188,6 +187,7 @@ interface StoredCacheEntry extends ThreadCacheEntry {
 
 export class ThreadCache implements ThreadCacheLike {
   private readonly entries = new Map<string, StoredCacheEntry>();
+  private readonly hashByConversation = new Map<string, string>();
   private readonly maxEntries: number;
   private readonly ttlMs: number;
 
@@ -196,13 +196,32 @@ export class ThreadCache implements ThreadCacheLike {
     this.ttlMs = options.ttlMs ?? DEFAULT_CACHE_TTL_MS;
   }
 
+  invalidate(hash: string): void {
+    const existing = this.entries.get(hash);
+    if (!existing) {
+      return;
+    }
+    this.entries.delete(hash);
+    if (this.hashByConversation.get(existing.conversationId) === hash) {
+      this.hashByConversation.delete(existing.conversationId);
+    }
+  }
+
+  invalidateConversation(conversationId: string): void {
+    const prevHash = this.hashByConversation.get(conversationId);
+    if (prevHash !== undefined) {
+      this.entries.delete(prevHash);
+      this.hashByConversation.delete(conversationId);
+    }
+  }
+
   lookup(hash: string): ThreadCacheEntry | null {
     const entry = this.entries.get(hash);
     if (!entry) {
       return null;
     }
     if (Date.now() - entry.updatedAt > this.ttlMs) {
-      this.entries.delete(hash);
+      this.invalidate(hash);
       return null;
     }
     // Refresh LRU order.
@@ -216,16 +235,29 @@ export class ThreadCache implements ThreadCacheLike {
     if (!conversationId) {
       return;
     }
-    this.entries.delete(hash);
+    this.invalidateConversation(conversationId);
+    this.invalidate(hash);
     this.entries.set(hash, { conversationId, turnCount, updatedAt: Date.now() });
+    this.hashByConversation.set(conversationId, hash);
     while (this.entries.size > this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey === undefined) {
         break;
       }
-      this.entries.delete(oldestKey);
+      this.invalidate(oldestKey);
     }
   }
+}
+
+function pruneSchemaMap(raw: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return out;
+  }
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    out[k] = prunePropertySchema(v);
+  }
+  return out;
 }
 
 function prunePropertySchema(raw: unknown): Record<string, unknown> {
@@ -237,6 +269,12 @@ function prunePropertySchema(raw: unknown): Record<string, unknown> {
   if (src.type !== undefined) {
     out.type = src.type;
   }
+  if ("const" in src && src.const !== undefined) {
+    out.const = src.const;
+  }
+  if (typeof src.$ref === "string") {
+    out.$ref = src.$ref;
+  }
   if (typeof src.description === "string" && src.description.trim().length > 0) {
     out.description = src.description.trim();
   }
@@ -247,14 +285,29 @@ function prunePropertySchema(raw: unknown): Record<string, unknown> {
     out.items = prunePropertySchema(src.items);
   }
   if (src.properties && typeof src.properties === "object" && !Array.isArray(src.properties)) {
-    const props: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(src.properties as Record<string, unknown>)) {
-      props[k] = prunePropertySchema(v);
-    }
-    out.properties = props;
+    out.properties = pruneSchemaMap(src.properties);
   }
   if (Array.isArray(src.required)) {
     out.required = src.required.filter((item) => typeof item === "string");
+  }
+  if (typeof src.additionalProperties === "boolean") {
+    out.additionalProperties = src.additionalProperties;
+  } else if (
+    src.additionalProperties &&
+    typeof src.additionalProperties === "object" &&
+    !Array.isArray(src.additionalProperties)
+  ) {
+    out.additionalProperties = prunePropertySchema(src.additionalProperties);
+  }
+  for (const combinator of ["anyOf", "oneOf", "allOf"] as const) {
+    if (Array.isArray(src[combinator])) {
+      out[combinator] = src[combinator].map((branch) => prunePropertySchema(branch));
+    }
+  }
+  for (const defsKey of ["$defs", "definitions"] as const) {
+    if (src[defsKey] && typeof src[defsKey] === "object" && !Array.isArray(src[defsKey])) {
+      out[defsKey] = pruneSchemaMap(src[defsKey]);
+    }
   }
   return out;
 }
@@ -351,6 +404,7 @@ export interface RenderedTurnPrompt {
   prompt: string;
   mode: ConversationMode;
   conversationId?: string;
+  matchedPrefixHash?: string;
   previousTurnCount: number;
 }
 
@@ -360,7 +414,8 @@ export function renderPromptForTurn(
   threadCache: ThreadCacheLike,
   maxPromptChars = DEFAULT_MAX_PROMPT_CHARS,
 ): RenderedTurnPrompt {
-  const toolsActive = req.tools.length > 0 && req.toolChoice !== "none";
+  const effectiveTools = req.toolChoice === "none" ? [] : req.tools;
+  const toolsActive = effectiveTools.length > 0;
 
   let lastAsstIdx = -1;
   for (let i = req.messages.length - 1; i >= 0; i -= 1) {
@@ -374,7 +429,7 @@ export function renderPromptForTurn(
     const prefixHash = computePrefixHash(
       modelKey,
       req.system,
-      req.tools,
+      effectiveTools,
       req.messages.slice(0, lastAsstIdx + 1),
     );
     const cached = threadCache.lookup(prefixHash);
@@ -392,6 +447,7 @@ export function renderPromptForTurn(
           prompt: deltaPrompt,
           mode: "reuse",
           conversationId: cached.conversationId,
+          matchedPrefixHash: prefixHash,
           previousTurnCount: cached.turnCount,
         };
       }
@@ -446,6 +502,13 @@ export function renderPromptForTurn(
     }
   }
 
+  if (prompt.length === 0) {
+    throw new BridgeError(
+      "INVALID_REQUEST",
+      "Rendered prompt is empty (no supported text or tool content found).",
+    );
+  }
+
   if (prompt.length > maxPromptChars) {
     throw new BridgeError(
       "INVALID_REQUEST",
@@ -460,34 +523,196 @@ export function renderPromptForTurn(
   };
 }
 
-interface Range {
-  start: number;
+interface ScannedToolCallBlock {
+  openStart: number;
   end: number;
+  jsonText: string;
+  unclosed?: boolean;
 }
 
-function collectCodeRanges(markdown: string): Range[] {
-  const ranges: Range[] = [];
-
-  const fenceRe = /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g;
-  for (const match of markdown.matchAll(fenceRe)) {
-    const start = (match.index ?? 0) + (match[1]?.length ?? 0);
-    ranges.push({ start, end: start + match[0].length - (match[1]?.length ?? 0) });
-  }
-
-  const inlineRe = /(?<!`)(`+)([\s\S]+?)(?<!`)\1(?!`)/g;
-  for (const match of markdown.matchAll(inlineRe)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (!ranges.some((r) => start >= r.start && start < r.end)) {
-      ranges.push({ start, end });
+function skipWhitespace(text: string, start: number): number {
+  let i = start;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (code === 32 || code === 9 || code === 10 || code === 13) {
+      i += 1;
+    } else {
+      break;
     }
   }
-
-  return ranges;
+  return i;
 }
 
-function isInsideRange(index: number, ranges: Range[]): boolean {
-  return ranges.some((r) => index >= r.start && index < r.end);
+function scanBalancedJsonEnd(text: string, start: number): number | null {
+  let i = skipWhitespace(text, start);
+  if (i >= text.length || text[i] !== "{") {
+    return null;
+  }
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return null;
+}
+
+function matchFenceOpen(text: string, lineStart: number): { fenceChar: string; fenceLen: number; bodyStart: number } | null {
+  let i = lineStart;
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) {
+    i += 1;
+  }
+  const ch = text[i];
+  if (ch !== "`" && ch !== "~") {
+    return null;
+  }
+  let len = 0;
+  while (i + len < text.length && text[i + len] === ch) {
+    len += 1;
+  }
+  if (len < 3) {
+    return null;
+  }
+  const nl = text.indexOf("\n", i + len);
+  if (nl === -1) {
+    return { fenceChar: ch, fenceLen: len, bodyStart: text.length };
+  }
+  return { fenceChar: ch, fenceLen: len, bodyStart: nl + 1 };
+}
+
+function advancePastFenceClose(text: string, bodyStart: number, fenceChar: string, fenceLen: number): number {
+  let pos = bodyStart;
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? text.length : nl;
+    let i = pos;
+    while (i < lineEnd && (text[i] === " " || text[i] === "\t")) {
+      i += 1;
+    }
+    let count = 0;
+    while (i + count < lineEnd && text[i + count] === fenceChar) {
+      count += 1;
+    }
+    if (count >= fenceLen) {
+      let rest = i + count;
+      while (rest < lineEnd && (text[rest] === " " || text[rest] === "\t")) {
+        rest += 1;
+      }
+      if (rest === lineEnd) {
+        return nl === -1 ? text.length : nl + 1;
+      }
+    }
+    if (nl === -1) {
+      break;
+    }
+    pos = nl + 1;
+  }
+  return text.length;
+}
+
+// Single-pass forward scanner so backticks inside tool-call JSON arguments never swallow
+// sibling tool calls and literal `</gwb_tool_call>` inside a JSON string never truncates the block.
+function scanToolCallBlocks(rawMarkdown: string): ScannedToolCallBlock[] {
+  const blocks: ScannedToolCallBlock[] = [];
+  let pos = 0;
+
+  while (pos < rawMarkdown.length) {
+    if (pos === 0 || rawMarkdown[pos - 1] === "\n") {
+      const fence = matchFenceOpen(rawMarkdown, pos);
+      if (fence) {
+        pos = advancePastFenceClose(rawMarkdown, fence.bodyStart, fence.fenceChar, fence.fenceLen);
+        continue;
+      }
+    }
+
+    if (rawMarkdown[pos] === "`") {
+      let tickLen = 0;
+      while (pos + tickLen < rawMarkdown.length && rawMarkdown[pos + tickLen] === "`") {
+        tickLen += 1;
+      }
+      const lineEnd = rawMarkdown.indexOf("\n", pos + tickLen);
+      const searchLimit = lineEnd === -1 ? rawMarkdown.length : lineEnd;
+      let cursor = pos + tickLen;
+      let closedAt = -1;
+      while (cursor < searchLimit) {
+        if (rawMarkdown[cursor] !== "`") {
+          cursor += 1;
+          continue;
+        }
+        let runLen = 0;
+        while (cursor + runLen < searchLimit && rawMarkdown[cursor + runLen] === "`") {
+          runLen += 1;
+        }
+        if (runLen === tickLen) {
+          closedAt = cursor + runLen;
+          break;
+        }
+        cursor += runLen;
+      }
+      pos = closedAt !== -1 ? closedAt : pos + tickLen;
+      continue;
+    }
+
+    if (rawMarkdown.startsWith(TOOL_CALL_OPEN, pos)) {
+      const openStart = pos;
+      const contentStart = pos + TOOL_CALL_OPEN.length;
+      const jsonEnd = scanBalancedJsonEnd(rawMarkdown, contentStart);
+      if (jsonEnd !== null) {
+        const afterWs = skipWhitespace(rawMarkdown, jsonEnd);
+        if (rawMarkdown.startsWith(TOOL_CALL_CLOSE, afterWs)) {
+          const end = afterWs + TOOL_CALL_CLOSE.length;
+          blocks.push({
+            openStart,
+            end,
+            jsonText: rawMarkdown.slice(contentStart, jsonEnd).trim(),
+          });
+          pos = end;
+          continue;
+        }
+      }
+
+      const closeIdx = rawMarkdown.indexOf(TOOL_CALL_CLOSE, contentStart);
+      const nextOpenIdx = rawMarkdown.indexOf(TOOL_CALL_OPEN, contentStart);
+      if (closeIdx === -1 || (nextOpenIdx !== -1 && nextOpenIdx < closeIdx)) {
+        blocks.push({ openStart, end: contentStart, jsonText: "", unclosed: true });
+        pos = contentStart;
+        continue;
+      }
+
+      const end = closeIdx + TOOL_CALL_CLOSE.length;
+      blocks.push({
+        openStart,
+        end,
+        jsonText: rawMarkdown.slice(contentStart, closeIdx).trim(),
+      });
+      pos = end;
+      continue;
+    }
+
+    pos += 1;
+  }
+
+  return blocks;
 }
 
 function matchesJsonType(value: unknown, expectedType: string): boolean {
@@ -580,24 +805,19 @@ export function parseToolCallResponse(
     return { prose: rawMarkdown.trim(), toolCalls: [], errors: [], attemptedToolCall: false };
   }
 
-  const codeRanges = collectCodeRanges(rawMarkdown);
   const toolMap = new Map(tools.map((t) => [t.name, t]));
   const toolCalls: CanonicalToolCall[] = [];
   const errors: string[] = [];
-  const matchedOpenStarts = new Set<number>();
-  let firstTagStart: number | null = null;
+  const blocks = scanToolCallBlocks(rawMarkdown);
+  const firstTagStart = blocks.length > 0 ? blocks[0]!.openStart : null;
 
-  for (const match of rawMarkdown.matchAll(TOOL_CALL_BLOCK_RE)) {
-    const start = match.index ?? 0;
-    if (isInsideRange(start, codeRanges)) {
+  for (const block of blocks) {
+    if (block.unclosed) {
+      errors.push("Unclosed <gwb_tool_call> tag (missing </gwb_tool_call>).");
       continue;
     }
-    matchedOpenStarts.add(start);
-    if (firstTagStart === null) {
-      firstTagStart = start;
-    }
 
-    const inner = (match[1] ?? "").trim();
+    const inner = block.jsonText;
     let parsed: unknown;
     try {
       parsed = parseJsonWithTrailingCommaCleanup(inner);
@@ -658,22 +878,6 @@ export function parseToolCallResponse(
     });
   }
 
-  // Detect any unclosed <gwb_tool_call> tag outside code fences/spans.
-  let searchPos = 0;
-  while (searchPos < rawMarkdown.length) {
-    const idx = rawMarkdown.indexOf(TOOL_CALL_OPEN, searchPos);
-    if (idx === -1) {
-      break;
-    }
-    if (!isInsideRange(idx, codeRanges) && !matchedOpenStarts.has(idx)) {
-      if (firstTagStart === null || idx < firstTagStart) {
-        firstTagStart = idx;
-      }
-      errors.push("Unclosed <gwb_tool_call> tag (missing </gwb_tool_call>).");
-    }
-    searchPos = idx + TOOL_CALL_OPEN.length;
-  }
-
   const rawProse = firstTagStart !== null ? rawMarkdown.slice(0, firstTagStart) : rawMarkdown;
   const prose = rawProse.replace(TOOL_RESULT_BLOCK_RE, "").trim();
 
@@ -699,6 +903,7 @@ function buildRepairPrompt(
   tools: CanonicalTool[],
   toolChoice: CanonicalToolChoice,
   reuseSameThread: boolean,
+  recentContext = "",
 ): string {
   const lines = [
     "Your previous tool-call output failed validation:",
@@ -706,6 +911,9 @@ function buildRepairPrompt(
     "",
   ];
   if (!reuseSameThread) {
+    if (recentContext) {
+      lines.push("Original request context:", recentContext, "");
+    }
     lines.push("Invalid previous output:", invalidDraft.slice(0, 4_000), "");
     lines.push(buildToolPreamble(tools, toolChoice), "");
   }
@@ -724,18 +932,21 @@ function longestCommonPrefix(a: string, b: string): number {
   return i;
 }
 
-export async function executeCanonicalTurn(
+export interface PreparedCanonicalTurn {
+  modelSpec: ResolvedModelSpec;
+  toolsActive: boolean;
+  rendered: RenderedTurnPrompt;
+}
+
+export function prepareCanonicalTurn(
   req: CanonicalRequest,
-  runner: BridgeTurnRunner,
   options: {
     env: NodeJS.ProcessEnv;
     defaultModel?: string;
     maxPromptChars?: number;
     threadCache: ThreadCacheLike;
-    signal?: AbortSignal;
-    onTextDelta?: (delta: string) => void;
   },
-): Promise<CanonicalTurnResult> {
+): PreparedCanonicalTurn {
   const modelSpec = resolveGeminiModelSpec(
     req.requestedModel,
     req.thinkingLevel,
@@ -749,6 +960,43 @@ export async function executeCanonicalTurn(
     options.threadCache,
     options.maxPromptChars ?? DEFAULT_MAX_PROMPT_CHARS,
   );
+  return { modelSpec, toolsActive, rendered };
+}
+
+export async function executeCanonicalTurn(
+  req: CanonicalRequest,
+  runner: BridgeTurnRunner,
+  options: {
+    env: NodeJS.ProcessEnv;
+    defaultModel?: string;
+    maxPromptChars?: number;
+    threadCache: ThreadCacheLike;
+    prepared?: PreparedCanonicalTurn;
+    signal?: AbortSignal;
+    onTextDelta?: (delta: string) => void;
+  },
+): Promise<CanonicalTurnResult> {
+  const prepared =
+    options.prepared ??
+    prepareCanonicalTurn(req, {
+      env: options.env,
+      defaultModel: options.defaultModel,
+      maxPromptChars: options.maxPromptChars,
+      threadCache: options.threadCache,
+    });
+  const { modelSpec, toolsActive, rendered } = prepared;
+  const effectiveTools = req.toolChoice === "none" ? [] : req.tools;
+
+  // Consume the cached prefix before dispatching so retries or forks after an in-flight
+  // mutation/failure never append onto an already-advanced Gemini web conversation.
+  if (rendered.mode === "reuse") {
+    if (rendered.conversationId) {
+      options.threadCache.invalidateConversation?.(rendered.conversationId);
+    }
+    if (rendered.matchedPrefixHash) {
+      options.threadCache.invalidate(rendered.matchedPrefixHash);
+    }
+  }
 
   // Stream live prose only when tools are disabled so malformed tool tags are never leaked over SSE.
   let emittedText = "";
@@ -796,12 +1044,21 @@ export async function executeCanonicalTurn(
   // At most one automatic repair turn when tool-call syntax/schema validation fails.
   if (toolsActive && parsed.errors.length > 0) {
     const reuseSameThread = Boolean(extResult.conversationId);
+    const recentContext = reuseSameThread
+      ? ""
+      : req.messages
+          .slice(-4)
+          .map((m) => serializeMessage(m, 1_000))
+          .filter(Boolean)
+          .join("\n\n")
+          .slice(0, 6_000);
     const repairPrompt = buildRepairPrompt(
       parsed.errors,
       extResult.markdown,
       req.tools,
       req.toolChoice,
       reuseSameThread,
+      recentContext,
     );
     extResult = await runner({
       prompt: repairPrompt,
@@ -843,7 +1100,7 @@ export async function executeCanonicalTurn(
       ...(parsed.prose ? { text: parsed.prose } : {}),
       ...(parsed.toolCalls.length > 0 ? { toolCalls: parsed.toolCalls } : {}),
     };
-    const nextHash = computePrefixHash(modelSpec.modelKey, req.system, req.tools, [
+    const nextHash = computePrefixHash(modelSpec.modelKey, req.system, effectiveTools, [
       ...req.messages,
       assistantMsg,
     ]);

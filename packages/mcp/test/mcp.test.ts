@@ -162,8 +162,10 @@ describe("@gemini-web-bridge/mcp stdio server", () => {
     fs.mkdirSync(allowedDir, { recursive: true });
     fs.mkdirSync(blockedDir, { recursive: true });
     const allowedFile = path.join(allowedDir, "ok.ts");
+    const dotDotFile = path.join(allowedDir, "..notes.txt");
     const blockedFile = path.join(blockedDir, "secret.txt");
     fs.writeFileSync(allowedFile, "export const v = 1;\n", "utf8");
+    fs.writeFileSync(dotDotFile, "allowed dotdot name\n", "utf8");
     fs.writeFileSync(blockedFile, "nope\n", "utf8");
 
     const bridge = createBridgeServer({
@@ -343,6 +345,9 @@ describe("@gemini-web-bridge/mcp stdio server", () => {
     assert.equal(promptPayload.isError, false);
     assert.equal(promptPayload.data.conversationId, "conv-mcp-1");
     assert.equal(promptPayload.data.truncated, true);
+    assert.equal(promptPayload.data.codeBlocksOmitted, true);
+    assert.equal(promptPayload.data.codeBlockCount, 1);
+    assert.ok(!("codeBlocks" in promptPayload.data));
     assert.ok(!("text" in promptPayload.data));
     assert.ok(
       mcp.frames.some(
@@ -350,7 +355,7 @@ describe("@gemini-web-bridge/mcp stdio server", () => {
       ),
     );
 
-    // follow-up in same session with codeOnly
+    // follow-up in same session with codeOnly omits duplicate codeBlocks array
     const codePayload = parseToolPayload(
       await mcp.request(7, "tools/call", {
         name: "gemini_prompt",
@@ -359,6 +364,8 @@ describe("@gemini-web-bridge/mcp stdio server", () => {
     );
     assert.equal(codePayload.isError, false);
     assert.equal(codePayload.data.code, "export const answer = 42;");
+    assert.equal(codePayload.data.codeBlockCount, 1);
+    assert.ok(!("codeBlocks" in codePayload.data));
     assert.equal(codePayload.data.mode, "reuse");
 
     // gemini_sessions CRUD
@@ -378,7 +385,15 @@ describe("@gemini-web-bridge/mcp stdio server", () => {
     );
     assert.equal(sessDel.data.deleted, true);
 
-    // GEMINI_BRIDGE_ALLOWED_ROOTS blocks outside paths
+    // GEMINI_BRIDGE_ALLOWED_ROOTS blocks outside paths but permits names starting with ".." inside root
+    const dotDotPayload = parseToolPayload(
+      await mcp.request("dotdot", "tools/call", {
+        name: "gemini_prompt",
+        arguments: { prompt: "Read dotdot", files: [dotDotFile] },
+      }),
+    );
+    assert.equal(dotDotPayload.isError, false);
+
     const blockedPayload = parseToolPayload(
       await mcp.request(10, "tools/call", {
         name: "gemini_prompt",

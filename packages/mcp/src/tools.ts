@@ -274,7 +274,10 @@ function isPathInsideRoot(targetPath: string, rootPath: string): boolean {
   const normTarget = process.platform === "win32" ? targetPath.toLowerCase() : targetPath;
   const normRoot = process.platform === "win32" ? rootPath.toLowerCase() : rootPath;
   const rel = path.relative(normRoot, normTarget);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
 }
 
 function validateAllowedFilePaths(filePaths: string[] | undefined, env: NodeJS.ProcessEnv): void {
@@ -327,7 +330,7 @@ function buildPromptResponse(
     const sized = formatTruncatedOutput(rawCode, options.maxResponseChars);
     return {
       code: sized.value,
-      codeBlocks: result.codeBlocks,
+      codeBlockCount: result.codeBlocks.length,
       conversationId: result.conversationId,
       mode: result.mode,
       model: result.model ?? null,
@@ -338,9 +341,16 @@ function buildPromptResponse(
   }
 
   const sized = formatTruncatedOutput(result.markdown, options.maxResponseChars);
+  const codeBlockChars = result.codeBlocks.reduce((sum, block) => sum + block.code.length, 0);
+  const omitCodeBlocks =
+    options.maxResponseChars !== undefined &&
+    result.codeBlocks.length > 0 &&
+    (sized.truncated || codeBlockChars > options.maxResponseChars);
   return {
     markdown: sized.value,
-    codeBlocks: result.codeBlocks,
+    ...(omitCodeBlocks
+      ? { codeBlockCount: result.codeBlocks.length, codeBlocksOmitted: true }
+      : { codeBlocks: result.codeBlocks }),
     conversationId: result.conversationId,
     mode: result.mode,
     model: result.model ?? null,

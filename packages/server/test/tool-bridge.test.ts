@@ -5,6 +5,7 @@ import {
   ThreadCache,
   executeCanonicalTurn,
   parseToolCallResponse,
+  pruneSchema,
   renderPromptForTurn,
   resolveGeminiModelSpec,
 } from "../src/proxy/tool-bridge.js";
@@ -272,5 +273,206 @@ describe("tool-bridge", () => {
     assert.equal(renderedTruncated.mode, "new");
     assert.ok(renderedTruncated.prompt.includes("[truncated "));
     assert.ok(renderedTruncated.prompt.includes("LATEST_DATA"));
+  });
+
+  it("evicts stale ThreadCache prefixes on reuse and excludes tools when toolChoice is none", async () => {
+    const cache = new ThreadCache();
+    const turn1Req: CanonicalRequest = {
+      requestedModel: "Neon",
+      messages: [{ role: "user", text: "Turn 1" }],
+      tools: SAMPLE_TOOLS,
+      toolChoice: "auto",
+      stream: false,
+    };
+
+    const t1 = await executeCanonicalTurn(
+      turn1Req,
+      async (args) => ({
+        requestId: "r1",
+        markdown: "Answer 1",
+        text: "Answer 1",
+        codeBlocks: [],
+        conversationId: "conv-branch-1",
+        mode: args.mode,
+        timing: { firstTokenMs: 1, generationMs: 2 },
+      }),
+      { env: {} as NodeJS.ProcessEnv, threadCache: cache },
+    );
+    assert.equal(t1.conversationId, "conv-branch-1");
+
+    // Turn 2 reuses conv-branch-1, then fails — the consumed [U1, A1] prefix must NOT stay reusable.
+    const turn2Req: CanonicalRequest = {
+      ...turn1Req,
+      messages: [
+        { role: "user", text: "Turn 1" },
+        { role: "assistant", text: "Answer 1" },
+        { role: "user", text: "Turn 2" },
+      ],
+    };
+    const seenModes: string[] = [];
+    await assert.rejects(
+      executeCanonicalTurn(
+        turn2Req,
+        async (args) => {
+          seenModes.push(args.mode);
+          throw new BridgeError("GENERATION_TIMEOUT", "Simulated failure after dispatch");
+        },
+        { env: {} as NodeJS.ProcessEnv, threadCache: cache },
+      ),
+    );
+    assert.deepEqual(seenModes, ["reuse"]);
+
+    const retryTurn2 = renderPromptForTurn(turn2Req, "Neon:(default)", cache);
+    assert.equal(retryTurn2.mode, "new");
+
+    // Turn with toolChoice="none" must NOT poison cache for a later toolChoice="auto" turn.
+    const noneCache = new ThreadCache();
+    const noneTurn: CanonicalRequest = {
+      requestedModel: "Neon",
+      messages: [{ role: "user", text: "Chat only" }],
+      tools: SAMPLE_TOOLS,
+      toolChoice: "none",
+      stream: false,
+    };
+    await executeCanonicalTurn(
+      noneTurn,
+      async (args) => ({
+        requestId: "none-1",
+        markdown: "Plain reply",
+        text: "Plain reply",
+        codeBlocks: [],
+        conversationId: "conv-none-1",
+        mode: args.mode,
+        timing: { firstTokenMs: 1, generationMs: 2 },
+      }),
+      { env: {} as NodeJS.ProcessEnv, threadCache: noneCache },
+    );
+    const autoFollowUp = renderPromptForTurn(
+      {
+        ...noneTurn,
+        toolChoice: "auto",
+        messages: [
+          { role: "user", text: "Chat only" },
+          { role: "assistant", text: "Plain reply" },
+          { role: "user", text: "Now use a tool" },
+        ],
+      },
+      "Neon:(default)",
+      noneCache,
+    );
+    assert.equal(autoFollowUp.mode, "new");
+    assert.ok(autoFollowUp.prompt.includes("## Tool Calling Protocol"));
+  });
+
+  it("handles backticks across parallel tool calls, literal closing tags in JSON strings, and schema combinators", async () => {
+    // Parallel tool calls each containing an odd number of backticks inside string arguments.
+    const parallelBackticks = [
+      "<gwb_tool_call>",
+      JSON.stringify({ name: "read_file", arguments: { path: "a`1.ts" } }),
+      "</gwb_tool_call>",
+      "<gwb_tool_call>",
+      JSON.stringify({ name: "list_dir", arguments: { dir: "src`2" } }),
+      "</gwb_tool_call>",
+    ].join("\n");
+    const parsedBackticks = parseToolCallResponse(parallelBackticks, SAMPLE_TOOLS, "auto");
+    assert.equal(parsedBackticks.errors.length, 0);
+    assert.equal(parsedBackticks.toolCalls.length, 2);
+    assert.equal(parsedBackticks.toolCalls[0]?.arguments.path, "a`1.ts");
+    assert.equal(parsedBackticks.toolCalls[1]?.arguments.dir, "src`2");
+
+    // Literal </gwb_tool_call> inside a JSON string argument must not truncate the outer block.
+    const embeddedClose =
+      '<gwb_tool_call>\n' +
+      JSON.stringify({
+        name: "read_file",
+        arguments: { path: "docs/</gwb_tool_call>/note.md" },
+      }) +
+      "\n</gwb_tool_call>";
+    const parsedEmbedded = parseToolCallResponse(embeddedClose, SAMPLE_TOOLS, "auto");
+    assert.equal(parsedEmbedded.errors.length, 0);
+    assert.equal(parsedEmbedded.toolCalls.length, 1);
+    assert.equal(parsedEmbedded.toolCalls[0]?.arguments.path, "docs/</gwb_tool_call>/note.md");
+
+    // pruneSchema preserves JSON Schema combinators, const, additionalProperties, $defs, and $ref.
+    const pruned = pruneSchema({
+      type: "object",
+      additionalProperties: false,
+      $defs: {
+        mode: { type: "string", const: "fast" },
+      },
+      properties: {
+        target: {
+          anyOf: [{ type: "string" }, { type: "null" }],
+        },
+        mode: { $ref: "#/$defs/mode" },
+      },
+    });
+    assert.equal(pruned.additionalProperties, false);
+    assert.deepEqual(pruned.$defs, { mode: { type: "string", const: "fast" } });
+    assert.deepEqual((pruned.properties as Record<string, unknown>).target, {
+      anyOf: [{ type: "string" }, { type: "null" }],
+    });
+    assert.deepEqual((pruned.properties as Record<string, unknown>).mode, {
+      $ref: "#/$defs/mode",
+    });
+
+    // Repair prompt when conversationId is null includes original request context.
+    const seenRepairPrompts: string[] = [];
+    const req: CanonicalRequest = {
+      requestedModel: "Neon",
+      messages: [{ role: "user", text: "Please read SPECIAL_TARGET.ts" }],
+      tools: SAMPLE_TOOLS,
+      toolChoice: "required",
+      stream: false,
+    };
+    const repaired = await executeCanonicalTurn(
+      req,
+      async (args) => {
+        seenRepairPrompts.push(args.prompt);
+        if (seenRepairPrompts.length === 1) {
+          return {
+            requestId: "null-conv-1",
+            markdown: '<gwb_tool_call>{"name":"read_file","arguments":{}}</gwb_tool_call>',
+            text: "",
+            codeBlocks: [],
+            conversationId: null,
+            mode: args.mode,
+            timing: { firstTokenMs: 1, generationMs: 2 },
+          };
+        }
+        return {
+          requestId: "null-conv-2",
+          markdown: '<gwb_tool_call>{"name":"read_file","arguments":{"path":"SPECIAL_TARGET.ts"}}</gwb_tool_call>',
+          text: "",
+          codeBlocks: [],
+          conversationId: "conv-after-repair",
+          mode: args.mode,
+          timing: { firstTokenMs: 1, generationMs: 2 },
+        };
+      },
+      { env: {} as NodeJS.ProcessEnv, threadCache: new ThreadCache() },
+    );
+    assert.equal(repaired.toolCalls[0]?.arguments.path, "SPECIAL_TARGET.ts");
+    assert.ok(seenRepairPrompts[1]?.includes("Original request context:"));
+    assert.ok(seenRepairPrompts[1]?.includes("SPECIAL_TARGET.ts"));
+
+    // Empty rendered prompt throws INVALID_REQUEST before reaching the runner.
+    let runnerCalled = false;
+    assert.throws(
+      () =>
+        renderPromptForTurn(
+          {
+            requestedModel: "Neon",
+            messages: [{ role: "user", text: "   " }],
+            tools: [],
+            toolChoice: "auto",
+            stream: false,
+          },
+          "Neon:(default)",
+          new ThreadCache(),
+        ),
+      (err: unknown) => err instanceof BridgeError && err.code === "INVALID_REQUEST",
+    );
+    assert.equal(runnerCalled, false);
   });
 });

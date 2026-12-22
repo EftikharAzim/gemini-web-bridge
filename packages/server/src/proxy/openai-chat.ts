@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import type http from "node:http";
 import { BridgeError } from "@gemini-web-bridge/shared";
-import { executeCanonicalTurn, mapEffortToThinkingLevel } from "./tool-bridge.js";
+import {
+  executeCanonicalTurn,
+  mapEffortToThinkingLevel,
+  prepareCanonicalTurn,
+} from "./tool-bridge.js";
 import type {
   CanonicalMessage,
   CanonicalRequest,
@@ -302,6 +306,19 @@ export async function handleOpenAiChatCompletions(
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
   try {
+    const prepared = prepareCanonicalTurn(canonical, {
+      env: deps.env,
+      defaultModel: deps.defaultModel,
+      maxPromptChars: deps.maxPromptChars,
+      threadCache: deps.threadCache,
+    });
+    if (deps.isExtensionConnected && !deps.isExtensionConnected()) {
+      throw new BridgeError(
+        "EXTENSION_DISCONNECTED",
+        "Chrome extension is not connected to the bridge server.",
+      );
+    }
+
     if (canonical.stream) {
       sseStarted = true;
       res.writeHead(200, {
@@ -331,6 +348,7 @@ export async function handleOpenAiChatCompletions(
       defaultModel: deps.defaultModel,
       maxPromptChars: deps.maxPromptChars,
       threadCache: deps.threadCache,
+      prepared,
       signal,
       onTextDelta:
         canonical.stream && !toolsActive

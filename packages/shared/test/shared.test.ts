@@ -340,6 +340,20 @@ describe("node token, context, and session helpers", () => {
       assert.equal(fs.existsSync(lockPath), false);
       const leftovers = fs.readdirSync(tmpDir).filter((f) => f.endsWith(".tmp") || f.endsWith(".lock"));
       assert.deepEqual(leftovers, []);
+
+      // An unremovable stale lock (e.g. directory causing EPERM/EISDIR on unlinkSync) must time out cleanly.
+      fs.mkdirSync(lockPath);
+      fs.utimesSync(lockPath, oldTime, oldTime);
+      assert.throws(
+        () =>
+          upsertSession(
+            "blocked-lock",
+            { conversationId: "conv-5" },
+            { homeDir: tmpDir, env, lockWaitMs: 120, lockStaleMs: 10 },
+          ),
+        (err: unknown) => err instanceof BridgeError && err.message.includes("Timed out acquiring session store lock"),
+      );
+      fs.rmdirSync(lockPath);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

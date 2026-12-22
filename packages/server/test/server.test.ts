@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -662,5 +663,42 @@ describe("bridge server integration", () => {
     const holdRes = await holdReq;
     assert.equal(holdRes.status, 200);
     assert.ok(!events.includes("check_ui:start"));
+  });
+
+  it("returns 400 on malformed HTTP and WS request targets without crashing the server", async () => {
+    const { url } = await setup();
+    const port = Number(new URL(url).port);
+
+    const rawHttp = await new Promise<string>((resolve, reject) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write("GET http://[ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+      });
+      const chunks: Buffer[] = [];
+      sock.on("data", (c) => chunks.push(c));
+      sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      sock.on("error", reject);
+    });
+    assert.match(rawHttp, /^HTTP\/1\.1 400 /);
+
+    const rawWs = await new Promise<string>((resolve, reject) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write(
+          "GET http://[ HTTP/1.1\r\n" +
+            "Host: 127.0.0.1\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+      });
+      const chunks: Buffer[] = [];
+      sock.on("data", (c) => chunks.push(c));
+      sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      sock.on("error", reject);
+    });
+    assert.match(rawWs, /^HTTP\/1\.1 400 /);
+
+    const health = await fetch(`${url}/health`);
+    assert.equal(health.status, 200);
   });
 });

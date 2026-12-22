@@ -17,6 +17,7 @@ import type { BridgeTurnRunner, ProxyDependencies } from "./types.js";
 export interface ProxyRouterOptions {
   runTurn: BridgeTurnRunner;
   listModels: ProxyDependencies["listModels"];
+  isExtensionConnected?: () => boolean;
   readJsonBody: (req: http.IncomingMessage) => Promise<unknown>;
   env?: NodeJS.ProcessEnv;
   defaultModel?: string;
@@ -37,6 +38,7 @@ export function createProxyRouter(options: ProxyRouterOptions): ProxyRouter {
   const deps: ProxyDependencies = {
     runTurn: options.runTurn,
     listModels: options.listModels,
+    isExtensionConnected: options.isExtensionConnected,
     env: options.env ?? process.env,
     defaultModel: options.defaultModel,
     keepaliveMs: options.keepaliveMs ?? 5_000,

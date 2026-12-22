@@ -7,5 +7,5 @@
     "types": ["node"],
     "noEmit": false
   },
-  "include": ["src/selectors.ts", "src/markdown.ts", "src/completion.ts", "src/models.ts", "test/**/*.ts"]
+  "include": ["src/selectors.ts", "src/markdown.ts", "src/completion.ts", "src/models.ts", "src/composer.ts", "test/**/*.ts"]
 }

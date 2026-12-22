@@ -2,7 +2,11 @@ import crypto from "node:crypto";
 import type http from "node:http";
 import { BridgeError } from "@gemini-web-bridge/shared";
 import { getProxyErrorStatus, sendOpenAiError } from "./openai-chat.js";
-import { executeCanonicalTurn, mapEffortToThinkingLevel } from "./tool-bridge.js";
+import {
+  executeCanonicalTurn,
+  mapEffortToThinkingLevel,
+  prepareCanonicalTurn,
+} from "./tool-bridge.js";
 import type {
   CanonicalMessage,
   CanonicalRequest,
@@ -118,6 +122,11 @@ function parseResponsesRequest(raw: unknown): CanonicalRequest {
         } else {
           messages.push({ role: "tool", toolResults: [result] });
         }
+        continue;
+      }
+
+      // Ignore non-message Responses items without a role (e.g. reasoning summary blocks).
+      if (typeof item.role !== "string" && item.type !== undefined && item.type !== "message") {
         continue;
       }
 
@@ -289,6 +298,19 @@ export async function handleOpenAiResponses(
   };
 
   try {
+    const prepared = prepareCanonicalTurn(canonical, {
+      env: deps.env,
+      defaultModel: deps.defaultModel,
+      maxPromptChars: deps.maxPromptChars,
+      threadCache: deps.threadCache,
+    });
+    if (deps.isExtensionConnected && !deps.isExtensionConnected()) {
+      throw new BridgeError(
+        "EXTENSION_DISCONNECTED",
+        "Chrome extension is not connected to the bridge server.",
+      );
+    }
+
     if (canonical.stream) {
       sseStarted = true;
       res.writeHead(200, {
@@ -320,6 +342,7 @@ export async function handleOpenAiResponses(
       defaultModel: deps.defaultModel,
       maxPromptChars: deps.maxPromptChars,
       threadCache: deps.threadCache,
+      prepared,
       signal,
       onTextDelta:
         canonical.stream && !toolsActive

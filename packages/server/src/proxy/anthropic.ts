@@ -7,6 +7,7 @@ import {
   estimateRequestTokens,
   executeCanonicalTurn,
   mapEffortToThinkingLevel,
+  prepareCanonicalTurn,
 } from "./tool-bridge.js";
 import type {
   CanonicalMessage,
@@ -163,6 +164,13 @@ function parseAnthropicPayload(
     });
   }
 
+  if (requireMessages && messages.length === 0) {
+    throw new BridgeError(
+      "INVALID_REQUEST",
+      "`messages` must contain at least one valid user or assistant message.",
+    );
+  }
+
   const tools: CanonicalTool[] = [];
   if (Array.isArray(raw.tools)) {
     for (const tool of raw.tools) {
@@ -271,6 +279,19 @@ export async function handleAnthropicMessages(
   let liveTextAccum = "";
 
   try {
+    const prepared = prepareCanonicalTurn(canonical, {
+      env: deps.env,
+      defaultModel: deps.defaultModel,
+      maxPromptChars: deps.maxPromptChars,
+      threadCache: deps.threadCache,
+    });
+    if (deps.isExtensionConnected && !deps.isExtensionConnected()) {
+      throw new BridgeError(
+        "EXTENSION_DISCONNECTED",
+        "Chrome extension is not connected to the bridge server.",
+      );
+    }
+
     if (canonical.stream) {
       sseStarted = true;
       res.writeHead(200, {
@@ -304,6 +325,7 @@ export async function handleAnthropicMessages(
       defaultModel: deps.defaultModel,
       maxPromptChars: deps.maxPromptChars,
       threadCache: deps.threadCache,
+      prepared,
       signal,
       onTextDelta:
         canonical.stream && !toolsActive

@@ -19,6 +19,8 @@ export interface SessionRecord {
 export interface SessionStoreOptions {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
+  lockWaitMs?: number;
+  lockStaleMs?: number;
 }
 
 export interface SessionUpsertInput {
@@ -60,10 +62,16 @@ function sleepSync(ms: number): void {
   Atomics.wait(WAIT_BUFFER, 0, 0, ms);
 }
 
-function withSessionsLock<T>(filePath: string, fn: () => T): T {
+function withSessionsLock<T>(
+  filePath: string,
+  fn: () => T,
+  options: Pick<SessionStoreOptions, "lockWaitMs" | "lockStaleMs"> = {},
+): T {
   const lockPath = `${filePath}.lock`;
+  const lockWaitMs = options.lockWaitMs ?? LOCK_WAIT_MS;
+  const lockStaleMs = options.lockStaleMs ?? LOCK_STALE_MS;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const deadline = Date.now() + lockWaitMs;
   let acquired = false;
 
   while (!acquired) {
@@ -76,15 +84,24 @@ function withSessionsLock<T>(filePath: string, fn: () => T): T {
       if (code !== "EEXIST") {
         throw err;
       }
+      if (Date.now() >= deadline) {
+        throw new BridgeError(
+          "INTERNAL_ERROR",
+          `Timed out acquiring session store lock (${lockPath}).`,
+        );
+      }
       try {
         const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+        if (Date.now() - stat.mtimeMs > lockStaleMs) {
           fs.unlinkSync(lockPath);
           continue;
         }
-      } catch {
-        // Lock disappeared between open and stat; retry immediately.
-        continue;
+      } catch (statErr) {
+        const statCode = (statErr as NodeJS.ErrnoException).code;
+        if (statCode === "ENOENT") {
+          continue;
+        }
+        // Non-ENOENT errors (e.g. EPERM/EACCES/EISDIR) must back off toward the deadline.
       }
       if (Date.now() >= deadline) {
         throw new BridgeError(
@@ -117,7 +134,20 @@ function saveSessionsMap(
   const tmpPath = path.join(dir, `.sessions.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
   try {
     fs.writeFileSync(tmpPath, `${JSON.stringify(sessions, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, filePath);
+    const maxAttempts = 5;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (renameErr) {
+        const code = (renameErr as NodeJS.ErrnoException).code;
+        const transient = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+        if (!transient || attempt === maxAttempts) {
+          throw renameErr;
+        }
+        sleepSync(15);
+      }
+    }
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);
@@ -202,7 +232,7 @@ export function upsertSession(
     sessions[name] = record;
     saveSessionsMap(sessions, options);
     return record;
-  });
+  }, options);
 }
 
 export function deleteSession(name: string, options: SessionStoreOptions = {}): boolean {
@@ -216,7 +246,7 @@ export function deleteSession(name: string, options: SessionStoreOptions = {}): 
     delete sessions[name];
     saveSessionsMap(sessions, options);
     return true;
-  });
+  }, options);
 }
 
 export function clearSessions(options: SessionStoreOptions = {}): number {
@@ -228,7 +258,7 @@ export function clearSessions(options: SessionStoreOptions = {}): number {
       saveSessionsMap({}, options);
     }
     return count;
-  });
+  }, options);
 }
 
 export function listSessions(options: SessionStoreOptions = {}): SessionRecord[] {
