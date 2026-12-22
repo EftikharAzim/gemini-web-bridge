@@ -156,6 +156,7 @@ function setComposerText(composer: Element, prompt: string): void {
   if (!inserted || !(el.textContent ?? "").includes(prompt.slice(0, Math.min(24, prompt.length)))) {
     el.innerHTML = "";
     const lines = prompt.replace(/\r\n/g, "\n").split("\n");
+    const fragment = document.createDocumentFragment();
     for (const line of lines) {
       const p = document.createElement("p");
       if (line.length === 0) {
@@ -163,8 +164,9 @@ function setComposerText(composer: Element, prompt: string): void {
       } else {
         p.textContent = line;
       }
-      el.appendChild(p);
+      fragment.appendChild(p);
     }
+    el.appendChild(fragment);
     el.dispatchEvent(
       new InputEvent("input", {
         bubbles: true,

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type http from "node:http";
 
 export function verifyRawToken(provided: string | undefined | null, expected: string): boolean {
   if (typeof provided !== "string" || provided.length === 0 || expected.length === 0) {
@@ -31,4 +32,18 @@ export function verifyBearerToken(
 ): boolean {
   const token = extractBearerToken(authorizationHeader);
   return verifyRawToken(token, expected);
+}
+
+export function verifyRequestToken(
+  headers: http.IncomingHttpHeaders,
+  expected: string,
+  allowApiKeyHeader = false,
+): boolean {
+  if (verifyBearerToken(headers.authorization, expected)) {
+    return true;
+  }
+  if (allowApiKeyHeader && typeof headers["x-api-key"] === "string") {
+    return verifyRawToken(headers["x-api-key"].trim(), expected);
+  }
+  return false;
 }

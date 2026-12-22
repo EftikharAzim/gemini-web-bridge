@@ -313,9 +313,75 @@ Add to workspace `.vscode/mcp.json` (or your user profile `mcp.json`):
 
 *(A companion portable skill is included at [`skills/gemini-web/SKILL.md`](skills/gemini-web/SKILL.md) with workflow and error-handling guidance for MCP and CLI fallback callers.)*
 
+## Model Backend Proxy (Mode B — OpenAI & Anthropic Compatible)
+
+In addition to Mode A (MCP), the local bridge server exposes OpenAI- and Anthropic-compatible proxy endpoints that translate structured tool calls over `gemini.google.com` using strict `<gwb_tool_call>` XML/JSON framing, fence-aware parsing, schema validation with 1 automatic repair retry, prefix-hashed thread reuse, and SSE keepalive buffering when tools are enabled.
+
+> **Reality check:** Because `gemini.google.com` runs serially in a single Chrome tab (~5–45s per turn) with no native function-calling API, Mode B is slower and more rate-limit-sensitive than Mode A MCP. Use Mode A for everyday reliability; opt into Mode B when you want a client to use Gemini directly as its model backend.
+
+Replace `<TOKEN>` below with the output of `gemini-web token`:
+
+### VS Code BYOK (`chatLanguageModels.json`)
+
+Run **`Chat: Manage Language Models`** → **Add Models** → **Custom Endpoint** (with `chat.agentHost.byokModels.enabled` on):
+
+```json
+[
+  {
+    "name": "Gemini Web Bridge",
+    "vendor": "customendpoint",
+    "apiKey": "${input:chat.lm.secret.GEMINI_BRIDGE_TOKEN}",
+    "apiType": "chat-completions",
+    "models": [
+      {
+        "id": "Neon",
+        "name": "Gemini Web (Neon)",
+        "url": "http://127.0.0.1:41235/openai/v1/chat/completions",
+        "toolCalling": true,
+        "vision": false,
+        "maxInputTokens": 128000,
+        "maxOutputTokens": 8192
+      }
+    ]
+  }
+]
+```
+
+### Codex CLI (`~/.codex/config.toml`)
+
+Export `GEMINI_BRIDGE_TOKEN` in your shell and add:
+
+```toml
+model = "Neon"
+model_provider = "gemini_web"
+
+[model_providers.gemini_web]
+name = "Gemini Web Bridge"
+base_url = "http://127.0.0.1:41235/openai/v1"
+wire_api = "responses"
+env_key = "GEMINI_BRIDGE_TOKEN"
+stream_idle_timeout_ms = 300000
+```
+
+### Claude Code (`~/.claude/settings.json`)
+
+Omit `/v1` because Claude Code appends `/v1/messages` and `/v1/messages/count_tokens`:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:41235/anthropic",
+    "ANTHROPIC_AUTH_TOKEN": "<TOKEN>",
+    "ANTHROPIC_MODEL": "Neon"
+  }
+}
+```
+
+*(Antigravity IDE/Desktop App uses built-in managed models and does not natively target an arbitrary local OpenAI/Anthropic `base_url`; use Mode A MCP for Antigravity.)*
+
 ## Local HTTP API
 
-All endpoints except `GET /health` require `Authorization: Bearer <token>`.
+All endpoints except `GET /health` require `Authorization: Bearer <token>` (`/anthropic/*` also accepts `x-api-key: <token>`).
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -325,6 +391,11 @@ All endpoints except `GET /health` require `Authorization: Bearer <token>`.
 | `POST` | `/v1/check-ui` | Inspect DOM selectors, auth, challenge, and rate-limit state (`?menu=1` or `{ "inspectMenu": true }`) |
 | `POST` | `/v1/prompt` | Queue a prompt (`stream: true` or `?stream=1` returns NDJSON events) |
 | `POST` | `/v1/shutdown` | Request graceful server shutdown |
+| `GET` | `/openai/v1/models` | OpenAI-format model list |
+| `POST` | `/openai/v1/chat/completions` | OpenAI Chat Completions endpoint with tool-calling bridge (VS Code BYOK) |
+| `POST` | `/openai/v1/responses` | OpenAI Responses endpoint with tool-calling bridge (Codex CLI) |
+| `POST` | `/anthropic/v1/messages` | Anthropic Messages endpoint with tool-calling bridge (Claude Code) |
+| `POST` | `/anthropic/v1/messages/count_tokens` | Fast local heuristic token estimator (does not touch Chrome) |
 | `WS` | `/ws` | Extension WebSocket endpoint (`Origin` must start with `chrome-extension://`) |
 
 ## Environment Variables
@@ -340,6 +411,7 @@ All endpoints except `GET /health` require `Authorization: Bearer <token>`.
 | `GEMINI_BRIDGE_WAIT_EXT_MS` | `2500` | Wait duration (ms) for extension reconnection when running `serve --daemon` |
 | `GEMINI_BRIDGE_NON_INTERACTIVE` | `0` | Set to `1`, `true`, or `yes` so the CLI does not wait on open non-TTY `stdin` unless `-` is passed |
 | `GEMINI_BRIDGE_ALLOWED_ROOTS` | *(unrestricted)* | Optional path-delimiter-separated (`:` on POSIX, `;` on Windows) list of directories allowed for MCP `files` attachments |
+| `GEMINI_BRIDGE_PROXY_DEFAULT_MODEL` | *(active UI model)* | Optional default Gemini model (supports `Model:low|medium|high`) used when Mode B clients send foreign model IDs like `claude-*` or `gpt-*` |
 
 ## Exit Codes
 

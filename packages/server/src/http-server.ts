@@ -3,8 +3,11 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   BridgeError,
+  DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
   DEFAULT_HOST,
   DEFAULT_PORT,
+  DEFAULT_SETTLE_MS,
+  DEFAULT_TOTAL_TIMEOUT_MS,
   MAX_REQUEST_BODY_BYTES,
   PROTOCOL_VERSION,
   validatePromptRequest,
@@ -20,8 +23,9 @@ import {
   readOrCreateToken,
   resolveDiagnosticsDir,
 } from "@gemini-web-bridge/shared/node";
-import { verifyBearerToken } from "./auth.js";
+import { verifyBearerToken, verifyRequestToken } from "./auth.js";
 import { saveDiagnosticSnapshot } from "./diagnostics.js";
+import { createProxyRouter, sendAnthropicError, sendOpenAiError } from "./proxy/index.js";
 import { SerialQueue } from "./queue.js";
 import { ExtensionHub } from "./ws-hub.js";
 
@@ -35,6 +39,9 @@ export interface BridgeServerOptions {
   helloTimeoutMs?: number;
   maxQueueLength?: number;
   queueTimeoutMs?: number;
+  proxyKeepaliveMs?: number;
+  proxyMaxPromptChars?: number;
+  proxyDefaultModel?: string;
   onShutdownRequested?: () => void;
 }
 
@@ -194,6 +201,43 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
     };
   };
 
+  const proxyRouter = createProxyRouter({
+    readJsonBody: (req) => readJsonBody(req, MAX_REQUEST_BODY_BYTES),
+    defaultModel: options.proxyDefaultModel,
+    keepaliveMs: options.proxyKeepaliveMs,
+    maxPromptChars: options.proxyMaxPromptChars,
+    listModels: (signal) => {
+      const requestId = crypto.randomUUID();
+      return queue.enqueue(requestId, () => hub.listModels(requestId), signal);
+    },
+    runTurn: (args) => {
+      const requestId = crypto.randomUUID();
+      return queue.enqueue(
+        requestId,
+        ({ signal }) =>
+          hub.runPrompt(
+            {
+              requestId,
+              prompt: args.prompt,
+              mode: args.mode,
+              ...(args.conversationId ? { conversationId: args.conversationId } : {}),
+              ...(args.model ? { model: args.model } : {}),
+              ...(args.thinkingLevel ? { thinkingLevel: args.thinkingLevel } : {}),
+              ...(args.stream ? { stream: true } : {}),
+              firstTokenTimeoutMs: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
+              totalTimeoutMs: DEFAULT_TOTAL_TIMEOUT_MS,
+              settleMs: DEFAULT_SETTLE_MS,
+            },
+            {
+              signal,
+              onChunk: args.onChunk,
+            },
+          ),
+        args.signal,
+      );
+    },
+  });
+
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const method = (req.method ?? "GET").toUpperCase();
     const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -201,6 +245,21 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
 
     if (method === "GET" && pathname === "/health") {
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (proxyRouter.canHandle(pathname)) {
+      const isAnthropic = pathname.startsWith("/anthropic/");
+      if (!verifyRequestToken(req.headers, tokenInfo.token, isAnthropic)) {
+        const authErr = new BridgeError("UNAUTHORIZED", "Missing or invalid bridge token.");
+        if (isAnthropic) {
+          sendAnthropicError(res, authErr);
+        } else {
+          sendOpenAiError(res, authErr);
+        }
+        return;
+      }
+      await proxyRouter.handle(req, res, parsedUrl);
       return;
     }
 
