@@ -1,0 +1,27 @@
+{
+  "name": "@gemini-web-bridge/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "gemini-web-mcp": "./dist/src/index.js"
+  },
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "dependencies": {
+    "@gemini-web-bridge/client": "0.1.0",
+    "@gemini-web-bridge/shared": "0.1.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node ./dist/src/index.js",
+    "test": "node --test dist/test/*.test.js"
+  }
+}

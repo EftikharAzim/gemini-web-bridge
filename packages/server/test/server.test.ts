@@ -544,4 +544,123 @@ describe("bridge server integration", () => {
     const diagErrBody = (await diagErrRes.json()) as ErrorResponse;
     assert.equal(diagErrBody.error.code, "SELECTOR_BROKEN");
   });
+
+  it("serializes /v1/models and /v1/check-ui behind active prompts and enforces queue bounds and timeouts", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-server-queue-"));
+    const bridge = createBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      homeDir: tmpDir,
+      maxQueueLength: 1,
+      queueTimeoutMs: 120,
+    });
+    const addr = await bridge.start();
+    const ws = await connectMockExtension(`ws://${addr.host}:${addr.port}/ws`, bridge.token);
+    cleanups.push(async () => {
+      ws.close();
+      await bridge.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const events: string[] = [];
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8")) as ServerToExtensionMessage;
+      if (msg.type === "run_prompt") {
+        events.push(`prompt:start:${msg.payload.prompt}`);
+        const holdMs = msg.payload.prompt === "hold-long" ? 260 : 90;
+        setTimeout(() => {
+          events.push(`prompt:end:${msg.payload.prompt}`);
+          ws.send(
+            JSON.stringify({
+              type: "prompt_result",
+              payload: {
+                requestId: msg.payload.requestId,
+                markdown: "ok",
+                text: "ok",
+                codeBlocks: [],
+                conversationId: "conv-q",
+                mode: msg.payload.mode,
+                timing: { firstTokenMs: 10, generationMs: holdMs },
+              },
+            }),
+          );
+        }, holdMs);
+      } else if (msg.type === "list_models") {
+        events.push("models:start");
+        ws.send(
+          JSON.stringify({
+            type: "models_result",
+            requestId: msg.requestId,
+            result: { currentModel: "Neon", models: [] },
+          }),
+        );
+      } else if (msg.type === "check_ui") {
+        events.push("check_ui:start");
+        ws.send(
+          JSON.stringify({
+            type: "ui_check_result",
+            requestId: msg.requestId,
+            result: {
+              ok: true,
+              url: "https://gemini.google.com/app",
+              conversationId: null,
+              authRequired: false,
+              challengeRequired: false,
+              rateLimited: null,
+              selectors: [],
+              selectorsVersion: "test",
+            },
+          }),
+        );
+      }
+    });
+
+    // 1. /v1/models waits behind active prompt instead of mutating the active tab concurrently.
+    const promptReq = fetch(`${addr.url}/v1/prompt`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "short" }),
+    });
+    await delay(15);
+    const modelsReq = fetch(`${addr.url}/v1/models`, {
+      headers: { Authorization: `Bearer ${bridge.token}` },
+    });
+    const [promptRes, modelsRes] = await Promise.all([promptReq, modelsReq]);
+    assert.equal(promptRes.status, 200);
+    assert.equal(modelsRes.status, 200);
+    assert.deepEqual(events, ["prompt:start:short", "prompt:end:short", "models:start"]);
+
+    // 2. Active prompt holds queue for 260ms while maxQueueLength=1 and queueTimeoutMs=120ms.
+    events.length = 0;
+    const holdReq = fetch(`${addr.url}/v1/prompt`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "hold-long" }),
+    });
+    await delay(15);
+    const queuedCheckUiReq = fetch(`${addr.url}/v1/check-ui`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}` },
+    });
+    await delay(15);
+    // Queue is full (1 pending check-ui) -> immediate 429 RATE_LIMITED.
+    const overflowRes = await fetch(`${addr.url}/v1/models`, {
+      headers: { Authorization: `Bearer ${bridge.token}` },
+    });
+    assert.equal(overflowRes.status, 429);
+    const overflowBody = (await overflowRes.json()) as ErrorResponse;
+    assert.equal(overflowBody.error.code, "RATE_LIMITED");
+    assert.equal(overflowBody.error.retryable, true);
+
+    // Queued check-ui exceeds queueTimeoutMs=120ms -> 408 FIRST_TOKEN_TIMEOUT.
+    const timedOutCheckUiRes = await queuedCheckUiReq;
+    assert.equal(timedOutCheckUiRes.status, 408);
+    const timeoutBody = (await timedOutCheckUiRes.json()) as ErrorResponse;
+    assert.equal(timeoutBody.error.code, "FIRST_TOKEN_TIMEOUT");
+    assert.equal(timeoutBody.error.retryable, true);
+
+    const holdRes = await holdReq;
+    assert.equal(holdRes.status, 200);
+    assert.ok(!events.includes("check_ui:start"));
+  });
 });

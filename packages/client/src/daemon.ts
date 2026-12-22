@@ -2,16 +2,17 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createClient } from "@gemini-web-bridge/client";
 import { DEFAULT_HOST, DEFAULT_PORT } from "@gemini-web-bridge/shared";
 import {
   formatHostForUrl,
   readOrCreateToken,
   readToken,
+  resolveBridgeHome,
   resolveLogPath,
   resolvePidPath,
   resolveServerUrl,
 } from "@gemini-web-bridge/shared/node";
+import { createClient } from "./client.js";
 
 interface PidFileInfo {
   pid: number;
@@ -21,8 +22,63 @@ interface PidFileInfo {
   startedAt?: string;
 }
 
+const START_LOCK_RETRY_MS = 100;
+const START_LOCK_STALE_MS = 15_000;
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function resolveStartLockPath(homeDir?: string): string {
+  const base = homeDir ? path.resolve(homeDir) : resolveBridgeHome();
+  return path.join(base, "server.start.lock");
+}
+
+async function withStartLock<T>(
+  homeDir: string | undefined,
+  waitMs: number,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const lockPath = resolveStartLockPath(homeDir);
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + Math.max(waitMs, 6_000);
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      fs.closeSync(fd);
+      acquired = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") {
+        throw err;
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > START_LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for bridge daemon startup lock (${lockPath}).`);
+      }
+      await sleep(START_LOCK_RETRY_MS);
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // Ignore cleanup errors if the lockfile was already removed.
+    }
+  }
 }
 
 export function isLoopbackUrl(url: string): boolean {
@@ -148,84 +204,88 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Sta
   const port = options.port ?? DEFAULT_PORT;
   const url = `http://${formatHostForUrl(host)}:${port}`;
   const logPath = resolveLogPath(options.homeDir);
+  const waitMs = options.waitMs ?? 6_000;
   const waitForExtensionMs = options.waitForExtensionMs ?? 0;
 
-  if (await isHealthy(url)) {
-    const existingPid = readPidFile(options.homeDir)?.pid ?? null;
-    const token = options.token ?? readToken({ homeDir: options.homeDir });
-    let extensionConnected = false;
-    if (token) {
-      extensionConnected = await waitForExtensionConnected(url, token, options.homeDir, 0);
-    }
-    return {
-      started: false,
-      alreadyRunning: true,
-      extensionConnected,
-      pid: existingPid,
-      url,
-      logPath,
-    };
-  }
-
-  // Ensure token exists before spawning the background server.
-  if (!options.token) {
-    readOrCreateToken({ homeDir: options.homeDir });
-  }
-
-  fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  const logFd = fs.openSync(logPath, "a");
-
-  const serverMain = resolveServerMainPath();
-  const childEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    GEMINI_BRIDGE_HOST: host,
-    GEMINI_BRIDGE_PORT: String(port),
-  };
-  if (options.homeDir) {
-    childEnv.GEMINI_BRIDGE_HOME = options.homeDir;
-  }
-  if (options.token) {
-    childEnv.GEMINI_BRIDGE_TOKEN = options.token;
-  }
-
-  let pid: number | null = null;
-  try {
-    const child = spawn(process.execPath, [serverMain], {
-      env: childEnv,
-      detached: true,
-      windowsHide: true,
-      stdio: ["ignore", logFd, logFd],
-    });
-    pid = child.pid ?? null;
-    child.unref();
-  } finally {
-    fs.closeSync(logFd);
-  }
-
-  const deadline = Date.now() + (options.waitMs ?? 6_000);
-  while (Date.now() < deadline) {
+  return withStartLock(options.homeDir, waitMs, async () => {
+    // Re-check health after acquiring the startup lock so concurrent callers coalesce onto one daemon.
     if (await isHealthy(url)) {
-      const pidInfo = readPidFile(options.homeDir);
+      const existingPid = readPidFile(options.homeDir)?.pid ?? null;
       const token = options.token ?? readToken({ homeDir: options.homeDir });
-      const extensionConnected =
-        token && waitForExtensionMs > 0
-          ? await waitForExtensionConnected(url, token, options.homeDir, waitForExtensionMs)
-          : false;
+      let extensionConnected = false;
+      if (token) {
+        extensionConnected = await waitForExtensionConnected(url, token, options.homeDir, 0);
+      }
       return {
-        started: true,
-        alreadyRunning: false,
+        started: false,
+        alreadyRunning: true,
         extensionConnected,
-        pid: pidInfo?.pid ?? pid,
+        pid: existingPid,
         url,
         logPath,
       };
     }
-    await sleep(150);
-  }
 
-  throw new Error(
-    `Background bridge server failed to become healthy at ${url}. Check logs at ${logPath}.`,
-  );
+    // Ensure token exists before spawning the background server.
+    if (!options.token) {
+      readOrCreateToken({ homeDir: options.homeDir });
+    }
+
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    const logFd = fs.openSync(logPath, "a");
+
+    const serverMain = resolveServerMainPath();
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      GEMINI_BRIDGE_HOST: host,
+      GEMINI_BRIDGE_PORT: String(port),
+    };
+    if (options.homeDir) {
+      childEnv.GEMINI_BRIDGE_HOME = options.homeDir;
+    }
+    if (options.token) {
+      childEnv.GEMINI_BRIDGE_TOKEN = options.token;
+    }
+
+    let pid: number | null = null;
+    try {
+      const child = spawn(process.execPath, [serverMain], {
+        env: childEnv,
+        detached: true,
+        windowsHide: true,
+        stdio: ["ignore", logFd, logFd],
+      });
+      pid = child.pid ?? null;
+      child.unref();
+    } finally {
+      fs.closeSync(logFd);
+    }
+
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      if (await isHealthy(url)) {
+        const pidInfo = readPidFile(options.homeDir);
+        const token = options.token ?? readToken({ homeDir: options.homeDir });
+        const extensionConnected =
+          token && waitForExtensionMs > 0
+            ? await waitForExtensionConnected(url, token, options.homeDir, waitForExtensionMs)
+            : false;
+        return {
+          started: true,
+          alreadyRunning: false,
+          extensionConnected,
+          pid: pidInfo?.pid ?? pid,
+          url,
+          logPath,
+        };
+      }
+      await sleep(150);
+    }
+
+    throw new Error(
+      `Background bridge server failed to become healthy at ${url}. Check logs at ${logPath}.`,
+    );
+  });
 }
 
 export interface EnsureServerOptions {
@@ -249,7 +309,7 @@ export async function ensureServerRunning(options: EnsureServerOptions): Promise
   const host = parsed.hostname === "localhost" ? "127.0.0.1" : parsed.hostname.replace(/^\[|\]$/g, "");
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : DEFAULT_PORT;
 
-  await startDaemon({
+  const result = await startDaemon({
     host,
     port,
     homeDir: options.homeDir,
@@ -257,7 +317,7 @@ export async function ensureServerRunning(options: EnsureServerOptions): Promise
     waitForExtensionMs: options.waitForExtensionMs ?? 4_000,
   });
 
-  return true;
+  return result.started;
 }
 
 export interface StopDaemonOptions {

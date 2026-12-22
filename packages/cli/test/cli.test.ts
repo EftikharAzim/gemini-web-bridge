@@ -398,6 +398,35 @@ describe("gemini-web CLI", () => {
     const doctorRes = await runCliProc(["doctor", "--format", "json"], { env });
     assert.equal(doctorRes.code, 0);
     assert.equal(JSON.parse(doctorRes.stdout).ok, true);
+
+    // Non-interactive mode ignores an open non-TTY stdin pipe that never sends EOF.
+    const openStdinRes = await new Promise<{ code: number; stdout: string; stderr: string }>(
+      (resolve, reject) => {
+        const child = spawn(process.execPath, [CLI_ENTRY, "-f", "json", "Open pipe test"], {
+          env: { ...process.env, ...env, GEMINI_BRIDGE_NON_INTERACTIVE: "1" },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        const out: Buffer[] = [];
+        const err: Buffer[] = [];
+        const timer = setTimeout(() => {
+          child.kill();
+          reject(new Error("CLI hung waiting on open stdin despite GEMINI_BRIDGE_NON_INTERACTIVE=1"));
+        }, 4_000);
+        child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+        child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          child.stdin.destroy();
+          resolve({
+            code: code ?? 1,
+            stdout: Buffer.concat(out).toString("utf8"),
+            stderr: Buffer.concat(err).toString("utf8"),
+          });
+        });
+      },
+    );
+    assert.equal(openStdinRes.code, 0, openStdinRes.stderr || openStdinRes.stdout);
+    assert.ok(JSON.parse(openStdinRes.stdout).markdown.includes("Open pipe test"));
   });
 
   it("starts and stops a background daemon on an isolated ephemeral port", async () => {

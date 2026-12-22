@@ -7,6 +7,8 @@ import {
   BridgeError,
   ERROR_EXIT_CODE,
   ERROR_HTTP_STATUS,
+  ERROR_REQUIRES_HUMAN_ACTION,
+  ERROR_RETRYABLE,
   PROTOCOL_VERSION,
   chooseCodeFence,
   extractCodeOutput,
@@ -52,7 +54,20 @@ describe("shared errors and serialization", () => {
     const roundTripped = BridgeError.fromSerialized(err.toJSON());
     assert.equal(roundTripped.code, "AUTH_REQUIRED");
     assert.equal(roundTripped.message, "Signed out");
+    assert.equal(roundTripped.retryable, false);
+    assert.equal(roundTripped.requiresHumanAction, true);
     assert.ok(roundTripped.hint.includes("sign in"));
+
+    assert.equal(ERROR_RETRYABLE.RATE_LIMITED, true);
+    assert.equal(ERROR_RETRYABLE.AUTH_REQUIRED, false);
+    assert.equal(ERROR_RETRYABLE.CHALLENGE_REQUIRED, false);
+    assert.equal(ERROR_RETRYABLE.SELECTOR_BROKEN, false);
+    assert.equal(ERROR_REQUIRES_HUMAN_ACTION.CHALLENGE_REQUIRED, true);
+    assert.equal(ERROR_REQUIRES_HUMAN_ACTION.FIRST_TOKEN_TIMEOUT, false);
+
+    const rateErr = new BridgeError("RATE_LIMITED", "Too fast").toJSON();
+    assert.equal(rateErr.retryable, true);
+    assert.equal(rateErr.requiresHumanAction, false);
   });
 
   it("formats errors in markdown/text and json", () => {
@@ -310,6 +325,21 @@ describe("node token, context, and session helpers", () => {
       );
       const loaded = loadSessions({ homeDir: tmpDir, env });
       assert.equal(loaded.corrupted?.thinkingLevel, null);
+
+      // Atomic writes leave no stray temp/lock files behind and recover from stale lockfiles.
+      const lockPath = `${resolveSessionsPath(tmpDir, env)}.lock`;
+      fs.writeFileSync(lockPath, "", "utf8");
+      const oldTime = new Date(Date.now() - 20_000);
+      fs.utimesSync(lockPath, oldTime, oldTime);
+      const recovered = upsertSession(
+        "after-stale-lock",
+        { conversationId: "conv-4", thinkingLevel: "medium" },
+        { homeDir: tmpDir, env },
+      );
+      assert.equal(recovered.turns, 1);
+      assert.equal(fs.existsSync(lockPath), false);
+      const leftovers = fs.readdirSync(tmpDir).filter((f) => f.endsWith(".tmp") || f.endsWith(".lock"));
+      assert.deepEqual(leftovers, []);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

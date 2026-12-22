@@ -33,6 +33,8 @@ export interface BridgeServerOptions {
   diagnosticsDir?: string;
   allowTestOrigin?: boolean;
   helloTimeoutMs?: number;
+  maxQueueLength?: number;
+  queueTimeoutMs?: number;
   onShutdownRequested?: () => void;
 }
 
@@ -166,7 +168,10 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
   const diagnosticsDir =
     options.diagnosticsDir ?? resolveDiagnosticsDir(options.homeDir);
 
-  const queue = new SerialQueue();
+  const queue = new SerialQueue({
+    maxQueueLength: options.maxQueueLength,
+    queueTimeoutMs: options.queueTimeoutMs,
+  });
   const hub = new ExtensionHub({
     token: tokenInfo.token,
     allowTestOrigin: options.allowTestOrigin,
@@ -214,6 +219,13 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
 
     if (method === "POST" && pathname === "/v1/check-ui") {
       const requestId = crypto.randomUUID();
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on("close", onClose);
       try {
         let inspectMenu = parsedUrl.searchParams.get("menu") === "1";
         if (!inspectMenu && req.headers["content-type"]?.includes("application/json")) {
@@ -222,7 +234,12 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
             inspectMenu = true;
           }
         }
-        const result = await hub.checkUi(requestId, { inspectMenu });
+        // Serialize DOM inspections with prompts so opening/closing the model menu never collides with generation.
+        const result = await queue.enqueue(
+          requestId,
+          () => hub.checkUi(requestId, { inspectMenu }),
+          abortController.signal,
+        );
         sendJson(res, 200, result);
       } catch (err) {
         const bridgeErr =
@@ -232,14 +249,27 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
                 requestId,
               });
         sendError(res, bridgeErr);
+      } finally {
+        res.off("close", onClose);
       }
       return;
     }
 
     if (method === "GET" && pathname === "/v1/models") {
       const requestId = crypto.randomUUID();
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on("close", onClose);
       try {
-        const result = await hub.listModels(requestId);
+        const result = await queue.enqueue(
+          requestId,
+          () => hub.listModels(requestId),
+          abortController.signal,
+        );
         sendJson(res, 200, result);
       } catch (err) {
         const bridgeErr =
@@ -249,6 +279,8 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
                 requestId,
               });
         sendError(res, bridgeErr);
+      } finally {
+        res.off("close", onClose);
       }
       return;
     }

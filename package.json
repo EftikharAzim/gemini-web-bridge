@@ -12,11 +12,12 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build --workspace=@gemini-web-bridge/shared && npm run build --workspace=@gemini-web-bridge/server && npm run build --workspace=@gemini-web-bridge/client && npm run build --workspace=@gemini-web-bridge/cli && npm run build --workspace=@gemini-web-bridge/extension",
-    "typecheck": "npm run typecheck --workspace=@gemini-web-bridge/shared && npm run typecheck --workspace=@gemini-web-bridge/server && npm run typecheck --workspace=@gemini-web-bridge/client && npm run typecheck --workspace=@gemini-web-bridge/cli && npm run typecheck --workspace=@gemini-web-bridge/extension",
-    "test": "npm run test --workspace=@gemini-web-bridge/shared && npm run test --workspace=@gemini-web-bridge/extension && npm run test --workspace=@gemini-web-bridge/server && npm run test --workspace=@gemini-web-bridge/client && npm run test --workspace=@gemini-web-bridge/cli",
+    "build": "npm run build --workspace=@gemini-web-bridge/shared && npm run build --workspace=@gemini-web-bridge/server && npm run build --workspace=@gemini-web-bridge/client && npm run build --workspace=@gemini-web-bridge/cli && npm run build --workspace=@gemini-web-bridge/extension && npm run build --workspace=@gemini-web-bridge/mcp",
+    "typecheck": "npm run typecheck --workspace=@gemini-web-bridge/shared && npm run typecheck --workspace=@gemini-web-bridge/server && npm run typecheck --workspace=@gemini-web-bridge/client && npm run typecheck --workspace=@gemini-web-bridge/cli && npm run typecheck --workspace=@gemini-web-bridge/extension && npm run typecheck --workspace=@gemini-web-bridge/mcp",
+    "test": "npm run test --workspace=@gemini-web-bridge/shared && npm run test --workspace=@gemini-web-bridge/extension && npm run test --workspace=@gemini-web-bridge/server && npm run test --workspace=@gemini-web-bridge/client && npm run test --workspace=@gemini-web-bridge/cli && npm run test --workspace=@gemini-web-bridge/mcp",
     "server": "npm run start --workspace=@gemini-web-bridge/server",
-    "cli": "npm run start --workspace=@gemini-web-bridge/cli --"
+    "cli": "npm run start --workspace=@gemini-web-bridge/cli --",
+    "mcp": "npm run start --workspace=@gemini-web-bridge/mcp"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.299",

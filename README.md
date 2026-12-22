@@ -19,11 +19,16 @@ Run prompts through your own authenticated [`gemini.google.com`](https://gemini.
 ## How It Works
 
 ```text
-gemini-web CLI (packages/cli)  /  @gemini-web-bridge/client (packages/client)
-    │ HTTP + Bearer token on 127.0.0.1:41235 (JSON or NDJSON streaming)
-    ▼
+Coding Agents (Claude Code / Codex / Antigravity / VS Code)   /   Terminal CLI
+    │ stdio MCP (4 tools)                  │ CLI + HTTP
+    ▼                                      ▼
+@gemini-web-bridge/mcp (packages/mcp)   gemini-web CLI (packages/cli)
+    └──────────────┬───────────────────────┘
+                   ▼  @gemini-web-bridge/client (auto-start daemon + HTTP/NDJSON SDK)
+                   │  HTTP + Bearer token on 127.0.0.1:41235
+                   ▼
 Local Bridge Server (packages/server)
-    ├── Serial FIFO queue (1 active prompt at a time)
+    ├── Bounded serial FIFO queue (prompts, models, and UI checks)
     ├── Bearer token auth + WS Origin check (chrome-extension:// only)
     ├── PID file + graceful POST /v1/shutdown
     └── Diagnostic snapshots (~/.gemini-web-bridge/diagnostics)
@@ -37,10 +42,11 @@ Chrome Extension MV3 (packages/extension/dist)
 
 | Package | Role |
 |---|---|
-| `packages/shared` | Browser-safe config, error codes, protocol validators, Markdown/code formatters, and Node-only helpers under `@gemini-web-bridge/shared/node` |
-| `packages/server` | Local HTTP + WebSocket bridge server, FIFO request queue, auth, and diagnostic writer |
+| `packages/shared` | Browser-safe config, error codes (`retryable` / `requiresHumanAction`), protocol validators, Markdown/code formatters, and Node-only helpers under `@gemini-web-bridge/shared/node` |
+| `packages/server` | Local HTTP + WebSocket bridge server, bounded FIFO queue, auth, and diagnostic writer |
 | `packages/extension` | Chrome Manifest V3 extension bundled with `esbuild` into `packages/extension/dist` |
-| `packages/client` | TypeScript/Node SDK (`createClient`) for programmatic use inside this workspace or via local link |
+| `packages/client` | TypeScript/Node SDK (`createClient`), daemon lifecycle (`ensureServerRunning`, `startDaemon`, `stopDaemon`), and session helpers |
+| `packages/mcp` | Zero-dependency stdio MCP server exposing 4 tools for coding agents |
 | `packages/cli` | `gemini-web` CLI, background daemon control, and interactive REPL |
 
 ## Prerequisites
@@ -225,6 +231,88 @@ for await (const event of client.promptStream({ prompt: "Summarize your findings
 }
 ```
 
+## Coding Agent Integration (MCP)
+
+`@gemini-web-bridge/mcp` exposes your local bridge over **stdio MCP** (zero extra dependencies, auto-starts the local daemon, reads `~/.gemini-web-bridge/token` locally so no token belongs in editor configs). All four coding agents share the same single Chrome connection and bounded FIFO queue.
+
+| MCP Tool | Purpose |
+|---|---|
+| `gemini_prompt` | Send a prompt with optional `files`, `session`, `conversationId`, `newChat`, `model`, `thinkingLevel`, `codeOnly`, `codeIndex`, and `maxResponseChars`. Streams MCP progress notifications and supports cancellation. |
+| `gemini_status` | Fast preflight for server/extension/queue status, with optional `checkUi` / `inspectMenu` diagnostics. |
+| `gemini_list_models` | List models and thinking levels currently visible in your Gemini account. |
+| `gemini_sessions` | `list`, `get`, `delete`, or `clear` named local sessions. |
+
+Errors return structured JSON (`isError: true`) including `code`, `message`, `hint`, `retryable`, and `requiresHumanAction` so agents stop immediately on sign-in, CAPTCHA, or selector errors.
+
+Build first (`npm run build`), then replace `<REPO>` below with the absolute path to your local clone:
+
+### Claude Code
+
+```bash
+claude mcp add -s user gemini-web -- node "<REPO>/packages/mcp/dist/src/index.js"
+```
+
+Or check in a project `.mcp.json` (extended timeout for longer reasoning turns):
+
+```json
+{
+  "mcpServers": {
+    "gemini-web": {
+      "command": "node",
+      "args": ["<REPO>/packages/mcp/dist/src/index.js"],
+      "timeout": 240000
+    }
+  }
+}
+```
+
+### Codex (OpenAI Codex CLI)
+
+```bash
+codex mcp add gemini-web -- node "<REPO>/packages/mcp/dist/src/index.js"
+```
+
+Or add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.gemini-web]
+command = "node"
+args = ["<REPO>/packages/mcp/dist/src/index.js"]
+```
+
+### Antigravity
+
+Add to `~/.gemini/config/mcp_config.json` (verify under **Additional Options (...) > MCP Servers**):
+
+```json
+{
+  "mcpServers": {
+    "gemini-web": {
+      "command": "node",
+      "args": ["<REPO>/packages/mcp/dist/src/index.js"]
+    }
+  }
+}
+```
+
+### VS Code (Copilot Agent Mode)
+
+Add to workspace `.vscode/mcp.json` (or your user profile `mcp.json`):
+
+```json
+{
+  "servers": {
+    "gemini-web": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["<REPO>/packages/mcp/dist/src/index.js"]
+    }
+  }
+}
+```
+
+*(A companion portable skill is included at [`skills/gemini-web/SKILL.md`](skills/gemini-web/SKILL.md) with workflow and error-handling guidance for MCP and CLI fallback callers.)*
+
 ## Local HTTP API
 
 All endpoints except `GET /health` require `Authorization: Bearer <token>`.
@@ -250,6 +338,8 @@ All endpoints except `GET /health` require `Authorization: Bearer <token>`.
 | `GEMINI_BRIDGE_TOKEN` | *(token file)* | Override bearer token without reading the token file |
 | `GEMINI_BRIDGE_AUTO_START` | `1` | Set to `0`, `false`, or `no` to disable auto-starting the daemon |
 | `GEMINI_BRIDGE_WAIT_EXT_MS` | `2500` | Wait duration (ms) for extension reconnection when running `serve --daemon` |
+| `GEMINI_BRIDGE_NON_INTERACTIVE` | `0` | Set to `1`, `true`, or `yes` so the CLI does not wait on open non-TTY `stdin` unless `-` is passed |
+| `GEMINI_BRIDGE_ALLOWED_ROOTS` | *(unrestricted)* | Optional path-delimiter-separated (`:` on POSIX, `;` on Windows) list of directories allowed for MCP `files` attachments |
 
 ## Exit Codes
 

@@ -4,10 +4,14 @@ import { parseArgs } from "node:util";
 import {
   BridgeError,
   createClient,
+  ensureServerRunning,
   extractCodeOutput,
   formatBridgeError,
   formatPromptResult,
   normalizeThinkingLevel,
+  removePidFile,
+  startDaemon,
+  stopDaemon,
 } from "@gemini-web-bridge/client";
 import type {
   BridgeStatus,
@@ -40,7 +44,6 @@ import {
 } from "@gemini-web-bridge/shared/node";
 import { createBridgeServer } from "@gemini-web-bridge/server";
 import { runInteractiveChat } from "./chat.js";
-import { ensureServerRunning, removePidFile, startDaemon, stopDaemon } from "./daemon.js";
 import { createStreamPrinter } from "./stream-printer.js";
 
 export const HELP_TEXT = `gemini-web - Execute prompts through your authenticated gemini.google.com Chrome session
@@ -625,8 +628,12 @@ export async function runCli(argv: string[]): Promise<number> {
     const hasDash = parsed.positionals.includes("-");
     const instruction = nonDashPositionals.join(" ").trim();
 
+    const nonInteractiveEnv = process.env.GEMINI_BRIDGE_NON_INTERACTIVE?.trim().toLowerCase();
+    const isNonInteractive =
+      nonInteractiveEnv === "1" || nonInteractiveEnv === "true" || nonInteractiveEnv === "yes";
+
     let stdinText: string | undefined;
-    if (hasDash || (!process.stdin.isTTY && !parsed.values["no-stdin"])) {
+    if (hasDash || (!process.stdin.isTTY && !parsed.values["no-stdin"] && !isNonInteractive)) {
       const rawStdin = await readStdin();
       if (rawStdin.trim().length > 0) {
         stdinText = rawStdin;

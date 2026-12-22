@@ -67,10 +67,44 @@ export const ERROR_DEFAULT_HINT: Record<BridgeErrorCode, string> = {
   INTERNAL_ERROR: "Check the bridge server logs for details.",
 };
 
+export const ERROR_RETRYABLE: Record<BridgeErrorCode, boolean> = {
+  INVALID_REQUEST: false,
+  UNAUTHORIZED: false,
+  AUTH_REQUIRED: false,
+  CHALLENGE_REQUIRED: false,
+  RATE_LIMITED: true,
+  FIRST_TOKEN_TIMEOUT: true,
+  GENERATION_TIMEOUT: true,
+  SELECTOR_BROKEN: false,
+  EXTENSION_DISCONNECTED: true,
+  TAB_CLOSED: true,
+  GENERATION_ABORTED: false,
+  MODEL_NOT_FOUND: false,
+  INTERNAL_ERROR: false,
+};
+
+export const ERROR_REQUIRES_HUMAN_ACTION: Record<BridgeErrorCode, boolean> = {
+  INVALID_REQUEST: false,
+  UNAUTHORIZED: true,
+  AUTH_REQUIRED: true,
+  CHALLENGE_REQUIRED: true,
+  RATE_LIMITED: false,
+  FIRST_TOKEN_TIMEOUT: false,
+  GENERATION_TIMEOUT: false,
+  SELECTOR_BROKEN: true,
+  EXTENSION_DISCONNECTED: true,
+  TAB_CLOSED: false,
+  GENERATION_ABORTED: false,
+  MODEL_NOT_FOUND: false,
+  INTERNAL_ERROR: false,
+};
+
 export interface SerializedBridgeError {
   code: BridgeErrorCode;
   message: string;
   hint?: string;
+  retryable?: boolean;
+  requiresHumanAction?: boolean;
   details?: Record<string, unknown>;
   diagnosticPath?: string;
   requestId?: string;
@@ -85,6 +119,8 @@ export function isBridgeErrorCode(value: unknown): value is BridgeErrorCode {
 export class BridgeError extends Error {
   readonly code: BridgeErrorCode;
   readonly hint: string;
+  readonly retryable: boolean;
+  readonly requiresHumanAction: boolean;
   readonly details?: Record<string, unknown>;
   readonly diagnosticPath?: string;
   readonly requestId?: string;
@@ -94,6 +130,8 @@ export class BridgeError extends Error {
     message: string,
     options: {
       hint?: string;
+      retryable?: boolean;
+      requiresHumanAction?: boolean;
       details?: Record<string, unknown>;
       diagnosticPath?: string;
       requestId?: string;
@@ -104,6 +142,8 @@ export class BridgeError extends Error {
     this.name = "BridgeError";
     this.code = code;
     this.hint = options.hint ?? ERROR_DEFAULT_HINT[code];
+    this.retryable = options.retryable ?? ERROR_RETRYABLE[code];
+    this.requiresHumanAction = options.requiresHumanAction ?? ERROR_REQUIRES_HUMAN_ACTION[code];
     this.details = options.details;
     this.diagnosticPath = options.diagnosticPath;
     this.requestId = options.requestId;
@@ -122,6 +162,8 @@ export class BridgeError extends Error {
       code: this.code,
       message: this.message,
       hint: this.hint,
+      retryable: this.retryable,
+      requiresHumanAction: this.requiresHumanAction,
     };
     if (this.details !== undefined) {
       serialized.details = this.details;
@@ -138,6 +180,8 @@ export class BridgeError extends Error {
   static fromSerialized(raw: SerializedBridgeError): BridgeError {
     return new BridgeError(raw.code, raw.message, {
       hint: raw.hint,
+      retryable: raw.retryable,
+      requiresHumanAction: raw.requiresHumanAction,
       details: raw.details,
       diagnosticPath: raw.diagnosticPath,
       requestId: raw.requestId,

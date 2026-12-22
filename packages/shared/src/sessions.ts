@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BridgeError } from "./errors.js";
@@ -50,13 +51,81 @@ export function resolveSessionsPath(
   return path.join(base, "sessions.json");
 }
 
+const LOCK_RETRY_MS = 20;
+const LOCK_WAIT_MS = 1_500;
+const LOCK_STALE_MS = 10_000;
+const WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(WAIT_BUFFER, 0, 0, ms);
+}
+
+function withSessionsLock<T>(filePath: string, fn: () => T): T {
+  const lockPath = `${filePath}.lock`;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      fs.closeSync(fd);
+      acquired = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") {
+        throw err;
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock disappeared between open and stat; retry immediately.
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new BridgeError(
+          "INTERNAL_ERROR",
+          `Timed out acquiring session store lock (${lockPath}).`,
+        );
+      }
+      sleepSync(LOCK_RETRY_MS);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // Ignore cleanup errors if the lockfile was already removed.
+    }
+  }
+}
+
 function saveSessionsMap(
   sessions: Record<string, SessionRecord>,
   options: SessionStoreOptions = {},
 ): void {
   const filePath = resolveSessionsPath(options.homeDir, options.env);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(sessions, null, 2)}\n`, "utf8");
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.sessions.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(sessions, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore missing temp file.
+    }
+    throw err;
+  }
 }
 
 export function loadSessions(options: SessionStoreOptions = {}): Record<string, SessionRecord> {
@@ -109,48 +178,57 @@ export function upsertSession(
   options: SessionStoreOptions = {},
 ): SessionRecord {
   assertValidSessionName(name);
-  const sessions = loadSessions(options);
-  const existing = sessions[name];
-  const nowIso = new Date().toISOString();
-  const sameConv = existing?.conversationId === update.conversationId;
-  const increment = update.incrementTurns ?? true;
+  const filePath = resolveSessionsPath(options.homeDir, options.env);
+  return withSessionsLock(filePath, () => {
+    const sessions = loadSessions(options);
+    const existing = sessions[name];
+    const nowIso = new Date().toISOString();
+    const sameConv = existing?.conversationId === update.conversationId;
+    const increment = update.incrementTurns ?? true;
 
-  const record: SessionRecord = {
-    name,
-    conversationId: update.conversationId,
-    model: update.model !== undefined ? update.model : (existing?.model ?? null),
-    thinkingLevel:
-      update.thinkingLevel !== undefined
-        ? update.thinkingLevel
-        : (existing?.thinkingLevel ?? null),
-    createdAt: sameConv && existing ? existing.createdAt : nowIso,
-    updatedAt: nowIso,
-    turns: (sameConv && existing ? existing.turns : 0) + (increment ? 1 : 0),
-  };
+    const record: SessionRecord = {
+      name,
+      conversationId: update.conversationId,
+      model: update.model !== undefined ? update.model : (existing?.model ?? null),
+      thinkingLevel:
+        update.thinkingLevel !== undefined
+          ? update.thinkingLevel
+          : (existing?.thinkingLevel ?? null),
+      createdAt: sameConv && existing ? existing.createdAt : nowIso,
+      updatedAt: nowIso,
+      turns: (sameConv && existing ? existing.turns : 0) + (increment ? 1 : 0),
+    };
 
-  sessions[name] = record;
-  saveSessionsMap(sessions, options);
-  return record;
+    sessions[name] = record;
+    saveSessionsMap(sessions, options);
+    return record;
+  });
 }
 
 export function deleteSession(name: string, options: SessionStoreOptions = {}): boolean {
   assertValidSessionName(name);
-  const sessions = loadSessions(options);
-  if (!(name in sessions)) {
-    return false;
-  }
-  delete sessions[name];
-  saveSessionsMap(sessions, options);
-  return true;
+  const filePath = resolveSessionsPath(options.homeDir, options.env);
+  return withSessionsLock(filePath, () => {
+    const sessions = loadSessions(options);
+    if (!(name in sessions)) {
+      return false;
+    }
+    delete sessions[name];
+    saveSessionsMap(sessions, options);
+    return true;
+  });
 }
 
 export function clearSessions(options: SessionStoreOptions = {}): number {
-  const sessions = loadSessions(options);
-  const count = Object.keys(sessions).length;
-  if (count > 0) {
-    saveSessionsMap({}, options);
-  }
-  return count;
+  const filePath = resolveSessionsPath(options.homeDir, options.env);
+  return withSessionsLock(filePath, () => {
+    const sessions = loadSessions(options);
+    const count = Object.keys(sessions).length;
+    if (count > 0) {
+      saveSessionsMap({}, options);
+    }
+    return count;
+  });
 }
 
 export function listSessions(options: SessionStoreOptions = {}): SessionRecord[] {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -7,7 +8,24 @@ import { createBridgeServer } from "@gemini-web-bridge/server";
 import { PROTOCOL_VERSION } from "@gemini-web-bridge/shared";
 import type { PromptStreamEvent, ServerToExtensionMessage } from "@gemini-web-bridge/shared";
 import { WebSocket } from "ws";
-import { createClient, getSession } from "../src/index.js";
+import { createClient, getSession, startDaemon, stopDaemon } from "../src/index.js";
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        server.close();
+        reject(new Error("Could not obtain free port"));
+        return;
+      }
+      const { port } = addr;
+      server.close(() => resolve(port));
+    });
+    server.on("error", reject);
+  });
+}
 
 async function connectMockExt(wsUrl: string, token: string): Promise<WebSocket> {
   const ws = new WebSocket(wsUrl, { headers: { Origin: "chrome-extension://client-test" } });
@@ -219,5 +237,29 @@ describe("@gemini-web-bridge/client SDK", () => {
       ),
     ]);
     assert.ok(cancelledId !== null);
+  });
+
+  it("coalesces concurrent startDaemon calls onto a single daemon process and stops cleanly", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-client-daemon-"));
+    const port = await getFreePort();
+    const url = `http://127.0.0.1:${port}`;
+    try {
+      const [a, b] = await Promise.all([
+        startDaemon({ host: "127.0.0.1", port, homeDir: tmpDir, waitForExtensionMs: 0 }),
+        startDaemon({ host: "127.0.0.1", port, homeDir: tmpDir, waitForExtensionMs: 0 }),
+      ]);
+      const startedCount = [a, b].filter((res) => res.started).length;
+      const alreadyCount = [a, b].filter((res) => res.alreadyRunning).length;
+      assert.equal(startedCount, 1);
+      assert.equal(alreadyCount, 1);
+      assert.equal(a.pid, b.pid);
+
+      const stopped = await stopDaemon({ url, homeDir: tmpDir });
+      assert.equal(stopped.stopped, true);
+      assert.equal(stopped.method, "http");
+    } finally {
+      await stopDaemon({ url, homeDir: tmpDir }).catch(() => undefined);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

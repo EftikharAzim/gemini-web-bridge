@@ -8,6 +8,8 @@ export const DEFAULT_WS_PATH = "/ws";
 export const DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 30_000;
 export const DEFAULT_TOTAL_TIMEOUT_MS = 180_000;
 export const DEFAULT_SETTLE_MS = 700;
+export const DEFAULT_MAX_QUEUE_LENGTH = 16;
+export const DEFAULT_QUEUE_TIMEOUT_MS = 120_000;
 
 export const HEARTBEAT_INTERVAL_MS = 20_000;
 export const HELLO_TIMEOUT_MS = 5_000;

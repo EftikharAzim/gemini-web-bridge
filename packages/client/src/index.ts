@@ -1,5 +1,7 @@
 export {
   BridgeError,
+  ERROR_REQUIRES_HUMAN_ACTION,
+  ERROR_RETRYABLE,
   THINKING_LEVELS,
   extractCodeOutput,
   formatBridgeError,
@@ -34,3 +36,16 @@ export {
 export type { SessionRecord } from "@gemini-web-bridge/shared/node";
 export { createClient } from "./client.js";
 export type { GeminiClientOptions, GeminiWebClient, PromptOptions } from "./client.js";
+export {
+  ensureServerRunning,
+  isLoopbackUrl,
+  removePidFile,
+  startDaemon,
+  stopDaemon,
+} from "./daemon.js";
+export type {
+  EnsureServerOptions,
+  StartDaemonOptions,
+  StartDaemonResult,
+  StopDaemonOptions,
+} from "./daemon.js";
