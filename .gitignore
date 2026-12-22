@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-test/
+*.tsbuildinfo
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db

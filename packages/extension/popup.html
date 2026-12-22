@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Gemini Web Bridge</title>
+    <style>
+      body {
+        width: 340px;
+        margin: 0;
+        padding: 14px;
+        font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+        font-size: 13px;
+        color: #18181b;
+        background: #fafafa;
+      }
+      h1 {
+        font-size: 15px;
+        margin: 0 0 10px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .badge {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #e2e8f0;
+        color: #334155;
+      }
+      .badge.connected {
+        background: #dcfce7;
+        color: #166534;
+      }
+      .badge.connecting {
+        background: #fef9c3;
+        color: #854d0e;
+      }
+      .badge.auth_error {
+        background: #fee2e2;
+        color: #991b1b;
+      }
+      .error {
+        font-size: 12px;
+        color: #b91c1c;
+        background: #fef2f2;
+        border: 1px solid #fecaca;
+        border-radius: 6px;
+        padding: 6px 8px;
+        margin-bottom: 10px;
+      }
+      label {
+        display: block;
+        font-size: 12px;
+        font-weight: 600;
+        margin: 8px 0 3px;
+        color: #3f3f46;
+      }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 6px 8px;
+        font-size: 12px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        border: 1px solid #d4d4d8;
+        border-radius: 6px;
+        background: #fff;
+      }
+      .actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      button {
+        flex: 1;
+        padding: 7px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        border-radius: 6px;
+        border: 1px solid #d4d4d8;
+        background: #fff;
+        color: #18181b;
+        cursor: pointer;
+      }
+      button.primary {
+        background: #18181b;
+        color: #fff;
+        border-color: #18181b;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+      .check-output {
+        margin-top: 10px;
+        padding: 8px;
+        border-radius: 6px;
+        border: 1px solid #e4e4e7;
+        background: #fff;
+        font-size: 11px;
+        max-height: 200px;
+        overflow-y: auto;
+        white-space: pre-wrap;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .hidden {
+        display: none;
+      }
+      .meta {
+        margin-top: 8px;
+        font-size: 11px;
+        color: #71717a;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>
+      <span>Gemini Web Bridge</span>
+      <span id="status-badge" class="badge">OFF</span>
+    </h1>
+
+    <div id="error-box" class="error hidden"></div>
+
+    <label for="server-url">Bridge WebSocket URL</label>
+    <input id="server-url" type="text" placeholder="ws://127.0.0.1:41235/ws" />
+
+    <label for="token">Bridge Token (from <code>gemini-web token</code>)</label>
+    <input id="token" type="password" placeholder="Paste hex token" />
+
+    <div class="actions">
+      <button id="save-btn" class="primary">Save &amp; Reconnect</button>
+      <button id="check-btn">Test Gemini UI</button>
+    </div>
+
+    <div id="check-output" class="check-output hidden"></div>
+    <div id="meta" class="meta"></div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

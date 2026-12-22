@@ -1,0 +1,30 @@
+{
+  "name": "gemini-web-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Execute prompts through an authenticated gemini.google.com Chrome session via a local Node bridge server and CLI.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@gemini-web-bridge/shared && npm run build --workspace=@gemini-web-bridge/server && npm run build --workspace=@gemini-web-bridge/client && npm run build --workspace=@gemini-web-bridge/cli && npm run build --workspace=@gemini-web-bridge/extension",
+    "typecheck": "npm run typecheck --workspace=@gemini-web-bridge/shared && npm run typecheck --workspace=@gemini-web-bridge/server && npm run typecheck --workspace=@gemini-web-bridge/client && npm run typecheck --workspace=@gemini-web-bridge/cli && npm run typecheck --workspace=@gemini-web-bridge/extension",
+    "test": "npm run test --workspace=@gemini-web-bridge/shared && npm run test --workspace=@gemini-web-bridge/extension && npm run test --workspace=@gemini-web-bridge/server && npm run test --workspace=@gemini-web-bridge/client && npm run test --workspace=@gemini-web-bridge/cli",
+    "server": "npm run start --workspace=@gemini-web-bridge/server",
+    "cli": "npm run start --workspace=@gemini-web-bridge/cli --"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.299",
+    "@types/jsdom": "^21.1.7",
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.25.0",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.7.2"
+  }
+}

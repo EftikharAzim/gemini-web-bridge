@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - name: Verify extension bundle has no Node or workspace imports
+        run: |
+          if grep -rnE 'node:|@gemini-web-bridge/' packages/extension/dist/*.js; then
+            echo "Extension bundle leaked Node or unbundled workspace imports"
+            exit 1
+          fi
+      - run: npm test
