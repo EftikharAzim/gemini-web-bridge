@@ -32,7 +32,8 @@ interface StoredSettings {
 
 interface ActiveRun {
   requestId: string;
-  tabId: number;
+  tabId: number | null;
+  cancelled: boolean;
 }
 
 let socket: WebSocket | null = null;
@@ -414,6 +415,22 @@ function sendPromptError(
   });
 }
 
+function cancelActiveRun(): void {
+  if (!activeRun) {
+    return;
+  }
+  const run = activeRun;
+  run.cancelled = true;
+  activeRun = null;
+  if (run.tabId !== null) {
+    void chrome.tabs
+      .sendMessage(run.tabId, { type: "CANCEL_PROMPT", requestId: run.requestId })
+      .catch(() => {
+        // Tab may already be closed or navigating.
+      });
+  }
+}
+
 async function handleRunPrompt(payload: ExtensionPromptPayload): Promise<void> {
   if (activeRun) {
     sendPromptError(
@@ -427,12 +444,19 @@ async function handleRunPrompt(payload: ExtensionPromptPayload): Promise<void> {
     return;
   }
 
+  const runSocket = socket;
+  const run: ActiveRun = { requestId: payload.requestId, tabId: null, cancelled: false };
+  activeRun = run;
+
   try {
     const tab = await ensureGeminiTabForPrompt(payload);
     const tabId = tab.id!;
     await ensureContentScriptReady(tabId);
+    if (run.cancelled || socket !== runSocket) {
+      return;
+    }
 
-    activeRun = { requestId: payload.requestId, tabId };
+    run.tabId = tabId;
 
     const response = (await chrome.tabs.sendMessage(tabId, {
       type: "EXECUTE_PROMPT",
@@ -441,6 +465,10 @@ async function handleRunPrompt(payload: ExtensionPromptPayload): Promise<void> {
       | { ok: true; result: ExtensionPromptResultPayload }
       | { ok: false; error: SerializedBridgeError; diagnostic?: DiagnosticSnapshot }
       | undefined;
+
+    if (run.cancelled || socket !== runSocket) {
+      return;
+    }
 
     if (!response) {
       throw new BridgeError("TAB_CLOSED", "Content script did not respond before closing.", {
@@ -455,6 +483,9 @@ async function handleRunPrompt(payload: ExtensionPromptPayload): Promise<void> {
       sendPromptError(payload.requestId, response.error, response.diagnostic);
     }
   } catch (err) {
+    if (run.cancelled || socket !== runSocket) {
+      return;
+    }
     if (err instanceof BridgeError) {
       sendPromptError(payload.requestId, { ...err.toJSON(), requestId: payload.requestId });
     } else {
@@ -469,7 +500,7 @@ async function handleRunPrompt(payload: ExtensionPromptPayload): Promise<void> {
       );
     }
   } finally {
-    if (activeRun?.requestId === payload.requestId) {
+    if (activeRun === run) {
       activeRun = null;
     }
   }
@@ -477,6 +508,10 @@ async function handleRunPrompt(payload: ExtensionPromptPayload): Promise<void> {
 
 async function handleCancelPrompt(requestId: string): Promise<void> {
   if (!activeRun || activeRun.requestId !== requestId) {
+    return;
+  }
+  activeRun.cancelled = true;
+  if (activeRun.tabId === null) {
     return;
   }
   try {
@@ -683,6 +718,7 @@ async function connect(force = false): Promise<void> {
         // Ignore close errors.
       }
       socket = null;
+      cancelActiveRun();
     }
 
     const settings = await getSettings();
@@ -772,6 +808,7 @@ async function connect(force = false): Promise<void> {
       }
       socket = null;
       stopHeartbeat();
+      cancelActiveRun();
 
       if (event.code === 4001) {
         connectionState = "auth_error";
@@ -811,12 +848,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     }
   });
   if (activeRun && activeRun.tabId === tabId) {
-    const reqId = activeRun.requestId;
+    const run = activeRun;
+    run.cancelled = true;
     activeRun = null;
     sendPromptError(
-      reqId,
+      run.requestId,
       new BridgeError("TAB_CLOSED", "The managed Gemini tab was closed during generation.", {
-        requestId: reqId,
+        requestId: run.requestId,
       }).toJSON(),
     );
   }
@@ -830,16 +868,17 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!redirectKind) {
     return;
   }
-  const reqId = activeRun.requestId;
+  const run = activeRun;
+  run.cancelled = true;
   activeRun = null;
   sendPromptError(
-    reqId,
+    run.requestId,
     new BridgeError(
       redirectKind === "challenge" ? "CHALLENGE_REQUIRED" : "AUTH_REQUIRED",
       redirectKind === "challenge"
         ? "Gemini tab redirected to a verification/CAPTCHA challenge."
         : "Gemini tab redirected to Google Sign-In.",
-      { requestId: reqId },
+      { requestId: run.requestId },
     ).toJSON(),
   );
 });
