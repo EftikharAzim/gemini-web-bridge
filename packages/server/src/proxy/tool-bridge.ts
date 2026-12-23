@@ -26,7 +26,7 @@ const UNSTABLE_TRAILING_MD_CLOSERS = /(?:\n`{3,}|\n~{3,}|\n\$\$|[`*~_$]+)$/;
 
 const FOREIGN_MODEL_PATTERN =
   /^(?:claude|gpt|o1|o3|o4|codex|chatgpt|text-davinci|anthropic|openai)(?:$|[-_./:])|^(?:default|gemini-web)$/i;
-const FAST_FOREIGN_MODEL_PATTERN = /(?:haiku|mini|nano)/i;
+const FAST_FOREIGN_MODEL_PATTERN = /(?:^|[-_./:])(?:haiku|mini|nano)(?:$|[-_./:])/i;
 
 export interface ResolvedModelSpec {
   model?: string;

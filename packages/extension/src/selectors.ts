@@ -1,7 +1,7 @@
 import { MAX_DIAGNOSTIC_HTML_BYTES } from "@gemini-web-bridge/shared";
 import type { DiagnosticSnapshot, SelectorCheckItem } from "@gemini-web-bridge/shared";
 
-export const SELECTORS_VERSION = "2026-12-22.6";
+export const SELECTORS_VERSION = "2026-12-23.1";
 
 export const SELECTOR_GROUPS = {
   composer: [
@@ -242,6 +242,40 @@ export function queryAllFirstMatch(
   return { elements: [], matchedSelector: null };
 }
 
+const EXCLUDED_MODEL_SWITCHER_ANCESTORS =
+  'bard-sidenav, side-navigation-v2, [data-test-id="actions-menu-button"], [data-test-id="actions-menu-icon"], project-list-item-menu';
+
+export function isExcludedModelSwitcherElement(el: Element): boolean {
+  if (el.closest(EXCLUDED_MODEL_SWITCHER_ANCESTORS) !== null) {
+    return true;
+  }
+  const ariaLabel = (el.getAttribute("aria-label") ?? "").trim();
+  return /^more options\b/i.test(ariaLabel);
+}
+
+export function queryModelSwitcher(
+  root: ParentNode,
+  requireVisible = true,
+): ElementMatch | null {
+  for (const selector of SELECTOR_GROUPS.modelSwitcherButton) {
+    let nodes: NodeListOf<Element>;
+    try {
+      nodes = root.querySelectorAll(selector);
+    } catch {
+      continue;
+    }
+    for (const node of nodes) {
+      if (isExcludedModelSwitcherElement(node)) {
+        continue;
+      }
+      if (!requireVisible || isVisible(node)) {
+        return { element: node, matchedSelector: selector };
+      }
+    }
+  }
+  return null;
+}
+
 export function getResponseTurns(doc: Document): ElementsMatch {
   return queryAllFirstMatch(doc, SELECTOR_GROUPS.responseTurn);
 }
@@ -378,6 +412,32 @@ export function parseConversationIdFromUrl(url: string): string | null {
 export function checkSelectors(doc: Document): SelectorCheckItem[] {
   const results: SelectorCheckItem[] = [];
   for (const [key, selectors] of Object.entries(SELECTOR_GROUPS)) {
+    if (key === "modelSwitcherButton") {
+      let matchedSelector: string | null = null;
+      let count = 0;
+      for (const selector of selectors) {
+        let nodes: NodeListOf<Element>;
+        try {
+          nodes = doc.querySelectorAll(selector);
+        } catch {
+          continue;
+        }
+        const filtered = Array.from(nodes).filter((el) => !isExcludedModelSwitcherElement(el));
+        if (filtered.length > 0) {
+          matchedSelector = selector;
+          count = filtered.length;
+          break;
+        }
+      }
+      const visible = queryModelSwitcher(doc, true);
+      results.push({
+        key,
+        matched: visible !== null || count > 0,
+        matchedSelector: visible?.matchedSelector ?? matchedSelector,
+        count,
+      });
+      continue;
+    }
     const all = queryAllFirstMatch(doc, selectors);
     const visible = queryFirst(doc, selectors, true);
     results.push({
@@ -424,7 +484,7 @@ function buildModelMenuContextHtml(doc: Document): string {
     collected.push(el);
   };
 
-  const switcher = queryFirst(doc, SELECTOR_GROUPS.modelSwitcherButton, false)?.element;
+  const switcher = queryModelSwitcher(doc, false)?.element;
   if (switcher) {
     const parent = switcher.parentElement;
     if (parent && parent.outerHTML.length <= 8_192) {
@@ -438,6 +498,14 @@ function buildModelMenuContextHtml(doc: Document): string {
     for (const id of controlled) {
       addUnique(doc.getElementById(id));
     }
+  }
+
+  const inputArea =
+    doc.querySelector("input-area-v2") ??
+    doc.querySelector(".input-area-container") ??
+    queryFirst(doc, SELECTOR_GROUPS.composer, false)?.element.closest("fieldset, form, .input-area");
+  if (inputArea) {
+    addUnique(inputArea);
   }
 
   const overlayContainer = doc.querySelector(".cdk-overlay-container");
@@ -477,7 +545,11 @@ function sanitizeHtmlExcerpt(doc: Document): string {
   }
 
   const contextHtml = buildModelMenuContextHtml(doc);
-  const mainHtml = sanitizeNodeHtml(root);
+  const rootClone = root.cloneNode(true) as Element;
+  for (const sidenav of rootClone.querySelectorAll("side-navigation-v2, bard-sidenav")) {
+    sidenav.remove();
+  }
+  const mainHtml = sanitizeNodeHtml(rootClone);
   const remainingBudget = Math.max(0, MAX_DIAGNOSTIC_HTML_BYTES - contextHtml.length);
   const trimmedMain =
     mainHtml.length > remainingBudget

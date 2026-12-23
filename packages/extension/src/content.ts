@@ -31,6 +31,7 @@ import {
   isButtonDisabled,
   parseConversationIdFromUrl,
   queryFirst,
+  queryModelSwitcher,
 } from "./selectors.js";
 
 interface ContentPingMessage {
@@ -278,7 +279,7 @@ async function runUiCheck(inspectMenu = false): Promise<UiCheckResult> {
   let openedForInspection = false;
 
   if (inspectMenu && !authRequired && !challengeRequired) {
-    const switcher = queryFirst(document, SELECTOR_GROUPS.modelSwitcherButton, true);
+    const switcher = queryModelSwitcher(document, true);
     if (switcher && switcher.element instanceof HTMLElement) {
       const preMenus = new Set<Element>(
         Array.from(document.querySelectorAll('.cdk-overlay-pane, gem-popover, [role="menu"], [role="listbox"]'))

@@ -10,7 +10,7 @@ import {
   isButtonDisabled,
   isVisible,
   queryAllFirstMatch,
-  queryFirst,
+  queryModelSwitcher,
 } from "./selectors.js";
 
 export interface ModelActionOptions {
@@ -188,7 +188,7 @@ function closeMenu(doc: Document, switcher?: Element | null): void {
 }
 
 export function readCurrentModelLabel(doc: Document): string | null {
-  const match = queryFirst(doc, SELECTOR_GROUPS.modelSwitcherButton, true);
+  const match = queryModelSwitcher(doc, true);
   if (!match) {
     return null;
   }
@@ -568,7 +568,7 @@ function findMenuRootForSwitcher(
 }
 
 function findOpenMenuRoot(doc: Document): Element | null {
-  const switcher = queryFirst(doc, SELECTOR_GROUPS.modelSwitcherButton, true)?.element;
+  const switcher = queryModelSwitcher(doc, true)?.element;
   if (switcher && switcher.getAttribute("aria-expanded") === "true") {
     const controlled = resolveControlledMenu(doc, switcher);
     if (controlled && hasMenuContent(getThinkingSearchRoot(controlled))) {
@@ -669,7 +669,7 @@ async function waitForModelSwitcher(doc: Document, options: ModelActionOptions =
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
-    const match = queryFirst(doc, SELECTOR_GROUPS.modelSwitcherButton, true);
+    const match = queryModelSwitcher(doc, true);
     if (match) {
       return match.element;
     }

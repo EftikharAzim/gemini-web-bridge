@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { BridgeError } from "@gemini-web-bridge/shared";
 import { JSDOM } from "jsdom";
-import { captureDiagnosticSnapshot } from "../src/selectors.js";
+import {
+  captureDiagnosticSnapshot,
+  checkSelectors,
+  queryModelSwitcher,
+} from "../src/selectors.js";
 import {
   configureModelAndThinking,
   listAvailableModels,
@@ -577,5 +581,49 @@ describe("models and thinking level picker", () => {
     observer.disconnect();
     assert.equal(switchedThinking.thinkingLevel, "low");
     assert.equal(neonModelClicks, 0);
+  });
+
+  it("ignores sidebar action menus matching 'mode' and preserves input-area HTML in diagnostics", async () => {
+    const hugeSidebarItems = Array.from(
+      { length: 220 },
+      (_, idx) => `<a href="/app/item-${idx}">${"Sidebar conversation entry ".repeat(10)}${idx}</a>`,
+    ).join("");
+    const dom = new JSDOM(`
+      <!doctype html>
+      <html>
+        <body>
+          <main class="chat-app">
+            <side-navigation-v2>
+              <bard-sidenav>
+                <gem-icon-button data-test-id="actions-menu-button">
+                  <button aria-label="More options for SQLite WAL Mode" aria-haspopup="menu">More</button>
+                </gem-icon-button>
+                ${hugeSidebarItems}
+              </bard-sidenav>
+            </side-navigation-v2>
+            <input-area-v2>
+              <rich-textarea><div class="ql-editor" contenteditable="true"></div></rich-textarea>
+              <span data-test-id="live-toolbar-marker">toolbar-visible</span>
+            </input-area-v2>
+          </main>
+        </body>
+      </html>
+    `);
+    const doc = dom.window.document;
+
+    assert.equal(queryModelSwitcher(doc, true), null);
+    const selectorChecks = checkSelectors(doc);
+    const switcherCheck = selectorChecks.find((s) => s.key === "modelSwitcherButton");
+    assert.equal(switcherCheck?.matched, false);
+    assert.equal(switcherCheck?.count, 0);
+
+    await assert.rejects(
+      listAvailableModels(doc, { timeoutMs: 120, pollMs: 20 }),
+      (err: unknown) => err instanceof BridgeError && err.code === "SELECTOR_BROKEN",
+    );
+
+    const snap = captureDiagnosticSnapshot(doc, "https://gemini.google.com/app", "sidebar-regression");
+    assert.ok(snap.htmlExcerpt.includes("toolbar-visible"));
+    assert.ok(!snap.htmlExcerpt.includes("Sidebar conversation entry"));
   });
 });

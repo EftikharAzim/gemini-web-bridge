@@ -49,6 +49,16 @@ describe("tool-bridge", () => {
       model: "Auto",
       modelKey: "Auto:(default)",
     });
+    assert.deepEqual(resolveGeminiModelSpec("gpt-4o-mini", undefined, emptyEnv), {
+      model: "Auto",
+      modelKey: "Auto:(default)",
+    });
+    assert.deepEqual(resolveGeminiModelSpec("gemini-web", undefined, emptyEnv), {
+      modelKey: "(active):(default)",
+    });
+    assert.deepEqual(resolveGeminiModelSpec("default", undefined, emptyEnv), {
+      modelKey: "(active):(default)",
+    });
     assert.deepEqual(resolveGeminiModelSpec("gpt-5", "medium", emptyEnv), {
       thinkingLevel: "medium",
       modelKey: "(active):medium",
