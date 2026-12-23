@@ -12,7 +12,7 @@ import {
 } from "./openai-chat.js";
 import { handleOpenAiResponses } from "./openai-responses.js";
 import { ThreadCache } from "./tool-bridge.js";
-import type { BridgeTurnRunner, ProxyDependencies } from "./types.js";
+import type { BridgeTurnRunner, ProxyDependencies, ProxyRequestMeta } from "./types.js";
 
 export interface ProxyRouterOptions {
   runTurn: BridgeTurnRunner;
@@ -31,6 +31,7 @@ export interface ProxyRouter {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     parsedUrl: URL,
+    meta?: ProxyRequestMeta,
   ): Promise<void>;
 }
 
@@ -53,6 +54,7 @@ export function createProxyRouter(options: ProxyRouterOptions): ProxyRouter {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     parsedUrl: URL,
+    meta?: ProxyRequestMeta,
   ): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
     const pathname = parsedUrl.pathname;
@@ -69,40 +71,46 @@ export function createProxyRouter(options: ProxyRouterOptions): ProxyRouter {
 
     try {
       if (method === "GET" && pathname === "/openai/v1/models") {
-        await handleOpenAiModels(res, deps, abortController.signal);
+        await handleOpenAiModels(res, deps, abortController.signal, meta);
         return;
       }
 
       if (method === "POST" && pathname === "/openai/v1/chat/completions") {
         const body = await options.readJsonBody(req);
-        await handleOpenAiChatCompletions(body, res, deps, abortController.signal);
+        await handleOpenAiChatCompletions(body, res, deps, abortController.signal, meta);
         return;
       }
 
       if (method === "POST" && pathname === "/openai/v1/responses") {
         const body = await options.readJsonBody(req);
-        await handleOpenAiResponses(body, res, deps, abortController.signal);
+        await handleOpenAiResponses(body, res, deps, abortController.signal, meta);
         return;
       }
 
       if (method === "POST" && pathname === "/anthropic/v1/messages/count_tokens") {
         const body = await options.readJsonBody(req);
-        handleAnthropicCountTokens(body, res);
+        handleAnthropicCountTokens(body, res, meta);
         return;
       }
 
       if (method === "POST" && pathname === "/anthropic/v1/messages") {
         const body = await options.readJsonBody(req);
-        await handleAnthropicMessages(body, res, deps, abortController.signal);
+        await handleAnthropicMessages(body, res, deps, abortController.signal, meta);
         return;
       }
 
+      if (meta) {
+        meta.errorCode = "INVALID_REQUEST";
+      }
       sendErr(res, new BridgeError("INVALID_REQUEST", `Route not found: ${method} ${pathname}`));
     } catch (err) {
       const bridgeErr =
         err instanceof BridgeError
           ? err
           : new BridgeError("INTERNAL_ERROR", err instanceof Error ? err.message : String(err));
+      if (meta) {
+        meta.errorCode = bridgeErr.code;
+      }
       sendErr(res, bridgeErr);
     } finally {
       res.off("close", onClose);

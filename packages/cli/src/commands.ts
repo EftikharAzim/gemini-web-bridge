@@ -299,9 +299,12 @@ export async function runCli(argv: string[]): Promise<number> {
 
       const pidPath = resolvePidPath();
       let shuttingDown = false;
+      const logReqEnv = process.env.GEMINI_BRIDGE_LOG_REQUESTS?.trim().toLowerCase();
+      const logRequests = logReqEnv !== "0" && logReqEnv !== "false" && logReqEnv !== "no";
       const bridge = createBridgeServer({
         host,
         port,
+        logRequests,
         onShutdownRequested: () => {
           void stop();
         },

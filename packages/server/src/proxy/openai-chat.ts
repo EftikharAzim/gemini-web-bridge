@@ -13,6 +13,7 @@ import type {
   CanonicalToolCall,
   CanonicalToolChoice,
   ProxyDependencies,
+  ProxyRequestMeta,
 } from "./types.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -245,6 +246,7 @@ export async function handleOpenAiModels(
   res: http.ServerResponse,
   deps: Pick<ProxyDependencies, "listModels">,
   signal?: AbortSignal,
+  meta?: ProxyRequestMeta,
 ): Promise<void> {
   try {
     const modelsResult = await deps.listModels(signal);
@@ -267,6 +269,9 @@ export async function handleOpenAiModels(
       err instanceof BridgeError
         ? err
         : new BridgeError("INTERNAL_ERROR", err instanceof Error ? err.message : String(err));
+    if (meta) {
+      meta.errorCode = bridgeErr.code;
+    }
     sendOpenAiError(res, bridgeErr);
   }
 }
@@ -276,6 +281,7 @@ export async function handleOpenAiChatCompletions(
   res: http.ServerResponse,
   deps: ProxyDependencies,
   signal?: AbortSignal,
+  meta?: ProxyRequestMeta,
 ): Promise<void> {
   let canonical: CanonicalRequest;
   let includeUsage: boolean;
@@ -283,11 +289,17 @@ export async function handleOpenAiChatCompletions(
     const parsed = parseOpenAiRequest(rawBody);
     canonical = parsed.canonical;
     includeUsage = parsed.includeUsage;
+    if (meta) {
+      meta.stream = canonical.stream;
+    }
   } catch (err) {
     const bridgeErr =
       err instanceof BridgeError
         ? err
         : new BridgeError("INVALID_REQUEST", err instanceof Error ? err.message : String(err));
+    if (meta) {
+      meta.errorCode = bridgeErr.code;
+    }
     sendOpenAiError(res, bridgeErr);
     return;
   }
@@ -312,6 +324,13 @@ export async function handleOpenAiChatCompletions(
       maxPromptChars: deps.maxPromptChars,
       threadCache: deps.threadCache,
     });
+    if (meta) {
+      meta.mode = prepared.rendered.mode;
+      meta.cache = prepared.rendered.mode === "reuse" ? "hit" : "miss";
+      meta.promptChars = prepared.rendered.prompt.length;
+      meta.model = prepared.modelSpec.model;
+      meta.thinkingLevel = prepared.modelSpec.thinkingLevel;
+    }
     if (deps.isExtensionConnected && !deps.isExtensionConnected()) {
       throw new BridgeError(
         "EXTENSION_DISCONNECTED",
@@ -363,6 +382,10 @@ export async function handleOpenAiChatCompletions(
             }
           : undefined,
     });
+    if (meta) {
+      meta.model = result.model;
+      meta.toolCalls = result.toolCalls.length;
+    }
 
     if (!canonical.stream) {
       const toolCallsPayload =
@@ -481,6 +504,9 @@ export async function handleOpenAiChatCompletions(
       err instanceof BridgeError
         ? err
         : new BridgeError("INTERNAL_ERROR", err instanceof Error ? err.message : String(err));
+    if (meta) {
+      meta.errorCode = bridgeErr.code;
+    }
     if (sseStarted) {
       writeSse({
         error: {

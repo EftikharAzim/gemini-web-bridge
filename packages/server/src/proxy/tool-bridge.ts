@@ -14,6 +14,7 @@ import type {
 } from "./types.js";
 
 const DEFAULT_MAX_PROMPT_CHARS = 200_000;
+const DEFAULT_TOOL_CATALOG_MAX_CHARS = 24_000;
 const DEFAULT_CACHE_MAX_ENTRIES = 32;
 const DEFAULT_CACHE_TTL_MS = 30 * 60_000;
 
@@ -323,16 +324,116 @@ export function pruneSchema(raw: Record<string, unknown> | undefined): Record<st
   return pruned;
 }
 
+function truncateDescription(raw: string, maxLen: number): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (maxLen <= 0 || collapsed.length === 0) {
+    return "";
+  }
+  if (collapsed.length <= maxLen) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function capSchemaDescriptions(
+  schema: Record<string, unknown>,
+  maxLen: number,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...schema };
+  if (typeof out.description === "string") {
+    const capped = truncateDescription(out.description, maxLen);
+    if (capped) {
+      out.description = capped;
+    } else {
+      delete out.description;
+    }
+  }
+  const mapEntries = (obj: unknown): Record<string, unknown> => {
+    const result: Record<string, unknown> = {};
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      return result;
+    }
+    for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
+      result[key] =
+        value && typeof value === "object" && !Array.isArray(value)
+          ? capSchemaDescriptions(value as Record<string, unknown>, maxLen)
+          : value;
+    }
+    return result;
+  };
+  if (out.properties && typeof out.properties === "object" && !Array.isArray(out.properties)) {
+    out.properties = mapEntries(out.properties);
+  }
+  if (out.items && typeof out.items === "object" && !Array.isArray(out.items)) {
+    out.items = capSchemaDescriptions(out.items as Record<string, unknown>, maxLen);
+  }
+  if (
+    out.additionalProperties &&
+    typeof out.additionalProperties === "object" &&
+    !Array.isArray(out.additionalProperties)
+  ) {
+    out.additionalProperties = capSchemaDescriptions(
+      out.additionalProperties as Record<string, unknown>,
+      maxLen,
+    );
+  }
+  for (const combinator of ["anyOf", "oneOf", "allOf"] as const) {
+    if (Array.isArray(out[combinator])) {
+      out[combinator] = out[combinator].map((branch) =>
+        branch && typeof branch === "object" && !Array.isArray(branch)
+          ? capSchemaDescriptions(branch as Record<string, unknown>, maxLen)
+          : branch,
+      );
+    }
+  }
+  for (const defsKey of ["$defs", "definitions"] as const) {
+    if (out[defsKey] && typeof out[defsKey] === "object" && !Array.isArray(out[defsKey])) {
+      out[defsKey] = mapEntries(out[defsKey]);
+    }
+  }
+  return out;
+}
+
+export function serializeToolCatalog(
+  tools: CanonicalTool[],
+  maxChars = DEFAULT_TOOL_CATALOG_MAX_CHARS,
+): string {
+  const baseCatalog = tools.map((tool) => {
+    const description = tool.description.replace(/\s+/g, " ").trim();
+    return {
+      name: tool.name,
+      ...(description ? { description } : {}),
+      parameters: pruneSchema(tool.parameters),
+    };
+  });
+
+  let serialized = JSON.stringify(baseCatalog);
+  if (serialized.length <= maxChars) {
+    return serialized;
+  }
+
+  for (const cap of [320, 160, 80, 0]) {
+    const capped = baseCatalog.map((entry) => {
+      const description = truncateDescription(entry.description ?? "", cap);
+      return {
+        name: entry.name,
+        ...(description ? { description } : {}),
+        parameters: capSchemaDescriptions(entry.parameters, cap),
+      };
+    });
+    serialized = JSON.stringify(capped);
+    if (serialized.length <= maxChars) {
+      return serialized;
+    }
+  }
+
+  return serialized;
+}
+
 function buildToolPreamble(tools: CanonicalTool[], toolChoice: CanonicalToolChoice): string {
   if (tools.length === 0 || toolChoice === "none") {
     return "";
   }
-
-  const catalog = tools.map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-    parameters: pruneSchema(tool.parameters),
-  }));
 
   const choiceRule =
     toolChoice === "required"
@@ -344,7 +445,7 @@ function buildToolPreamble(tools: CanonicalTool[], toolChoice: CanonicalToolChoi
   return [
     "## Tool Calling Protocol",
     "You have access to the following tools (JSON Schema parameters):",
-    JSON.stringify(catalog, null, 2),
+    serializeToolCatalog(tools),
     "",
     "Rules:",
     `1. To invoke a tool, emit one block per call using EXACTLY this format (strict JSON inside the tags):`,

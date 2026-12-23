@@ -6,7 +6,8 @@ import { afterEach, describe, it } from "node:test";
 import { PROTOCOL_VERSION } from "@gemini-web-bridge/shared";
 import type { ServerToExtensionMessage } from "@gemini-web-bridge/shared";
 import { WebSocket } from "ws";
-import { createBridgeServer } from "../src/http-server.js";
+import { createBridgeServer, formatRequestLog } from "../src/http-server.js";
+import type { RequestLogEntry } from "../src/http-server.js";
 
 async function connectMockExt(wsUrl: string, token: string): Promise<WebSocket> {
   const ws = new WebSocket(wsUrl, {
@@ -665,5 +666,227 @@ describe("Mode B proxy routes (OpenAI Chat, OpenAI Responses, Anthropic Messages
     });
     assert.equal(antEmpty.status, 400);
     assert.equal(dispatched, 0);
+  });
+
+  it("supports configurable and thinking-aware Mode B timeouts with clamping", async () => {
+    const runScenario = async (env: NodeJS.ProcessEnv, requestBody: Record<string, unknown>) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-proxy-timeout-"));
+      const bridge = createBridgeServer({
+        host: "127.0.0.1",
+        port: 0,
+        homeDir: tmpDir,
+        env,
+      });
+      const addr = await bridge.start();
+      const ws = await connectMockExt(`ws://${addr.host}:${addr.port}/ws`, bridge.token);
+      let seenTimeouts: { firstTokenTimeoutMs: number; totalTimeoutMs: number } | null = null;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as ServerToExtensionMessage;
+        if (msg.type === "run_prompt") {
+          seenTimeouts = {
+            firstTokenTimeoutMs: msg.payload.firstTokenTimeoutMs,
+            totalTimeoutMs: msg.payload.totalTimeoutMs,
+          };
+          ws.send(
+            JSON.stringify({
+              type: "prompt_result",
+              payload: {
+                requestId: msg.payload.requestId,
+                markdown: "ok",
+                text: "ok",
+                codeBlocks: [],
+                conversationId: "conv-to",
+                mode: msg.payload.mode,
+                timing: { firstTokenMs: 1, generationMs: 2 },
+              },
+            }),
+          );
+        }
+      });
+      try {
+        const res = await fetch(`${addr.url}/openai/v1/chat/completions`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(requestBody),
+        });
+        assert.equal(res.status, 200);
+        return seenTimeouts;
+      } finally {
+        ws.close();
+        await bridge.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    assert.deepEqual(
+      await runScenario({}, { model: "Auto", messages: [{ role: "user", content: "hi" }] }),
+      { firstTokenTimeoutMs: 30_000, totalTimeoutMs: 180_000 },
+    );
+    assert.deepEqual(
+      await runScenario({}, { model: "Neon:high", messages: [{ role: "user", content: "think" }] }),
+      { firstTokenTimeoutMs: 60_000, totalTimeoutMs: 180_000 },
+    );
+    assert.deepEqual(
+      await runScenario(
+        {
+          GEMINI_BRIDGE_PROXY_FIRST_TOKEN_TIMEOUT_MS: "45000",
+          GEMINI_BRIDGE_PROXY_TIMEOUT_MS: "240000",
+        },
+        { model: "Neon:high", messages: [{ role: "user", content: "env" }] },
+      ),
+      { firstTokenTimeoutMs: 45_000, totalTimeoutMs: 240_000 },
+    );
+    assert.deepEqual(
+      await runScenario(
+        { GEMINI_BRIDGE_PROXY_TIMEOUT_MS: "25000" },
+        { model: "Neon:high", messages: [{ role: "user", content: "clamp" }] },
+      ),
+      { firstTokenTimeoutMs: 25_000, totalTimeoutMs: 25_000 },
+    );
+  });
+
+  it("emits concise metadata-only request logs without prompt text or tokens", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-proxy-log-"));
+    const logs: RequestLogEntry[] = [];
+    const bridge = createBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      homeDir: tmpDir,
+      onRequestLog: (entry) => logs.push(entry),
+    });
+    const addr = await bridge.start();
+    const ws = await connectMockExt(`ws://${addr.host}:${addr.port}/ws`, bridge.token);
+    cleanups.push(async () => {
+      ws.close();
+      await bridge.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8")) as ServerToExtensionMessage;
+      if (msg.type === "run_prompt") {
+        const { requestId, prompt, mode } = msg.payload;
+        if (prompt.includes("TOOL_RESULT_OK")) {
+          ws.send(
+            JSON.stringify({
+              type: "prompt_result",
+              payload: {
+                requestId,
+                markdown: "Done.",
+                text: "Done.",
+                codeBlocks: [],
+                conversationId: "conv-log-1",
+                mode,
+                model: "Neon",
+                timing: { firstTokenMs: 1, generationMs: 2 },
+              },
+            }),
+          );
+          return;
+        }
+        if (prompt.includes("TOP_SECRET_PROMPT_STRING")) {
+          ws.send(
+            JSON.stringify({
+              type: "prompt_result",
+              payload: {
+                requestId,
+                markdown: "Secret handled.",
+                text: "Secret handled.",
+                codeBlocks: [],
+                conversationId: "conv-log-v1",
+                mode,
+                model: "Auto",
+                timing: { firstTokenMs: 1, generationMs: 2 },
+              },
+            }),
+          );
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            type: "prompt_result",
+            payload: {
+              requestId,
+              markdown: '<gwb_tool_call>{"name":"ping","arguments":{}}</gwb_tool_call>',
+              text: "",
+              codeBlocks: [],
+              conversationId: "conv-log-1",
+              mode,
+              model: "Neon",
+              timing: { firstTokenMs: 1, generationMs: 2 },
+            },
+          }),
+        );
+      }
+    });
+
+    const v1Res = await fetch(`${addr.url}/v1/prompt`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "TOP_SECRET_PROMPT_STRING", model: "Auto" }),
+    });
+    assert.equal(v1Res.status, 200);
+
+    const tools = [
+      { type: "function", function: { name: "ping", description: "Ping", parameters: { type: "object", properties: {} } } },
+    ];
+    const t1Res = await fetch(`${addr.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "Neon", tools, messages: [{ role: "user", content: "start" }] }),
+    });
+    assert.equal(t1Res.status, 200);
+    const t1Json = (await t1Res.json()) as {
+      choices: Array<{ message: { tool_calls: Array<{ id: string }> } }>;
+    };
+    const callId = t1Json.choices[0]!.message.tool_calls[0]!.id;
+
+    const t2Res = await fetch(`${addr.url}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Neon",
+        tools,
+        messages: [
+          { role: "user", content: "start" },
+          { role: "assistant", content: null, tool_calls: [{ id: callId, type: "function", function: { name: "ping", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: callId, content: "TOOL_RESULT_OK" },
+        ],
+      }),
+    });
+    assert.equal(t2Res.status, 200);
+
+    const unauthRes = await fetch(`${addr.url}/openai/v1/models`, {
+      headers: { Authorization: "Bearer TOP_SECRET_BEARER_TOKEN" },
+    });
+    assert.equal(unauthRes.status, 401);
+
+    assert.equal(logs.length, 4);
+    assert.equal(logs[0]?.path, "/v1/prompt");
+    assert.equal(logs[0]?.status, 200);
+    assert.equal(logs[0]?.mode, "new");
+    assert.equal(logs[0]?.model, "Auto");
+    assert.equal(logs[0]?.promptChars, "TOP_SECRET_PROMPT_STRING".length);
+    assert.ok((logs[0]?.durationMs ?? -1) >= 0);
+
+    assert.equal(logs[1]?.path, "/openai/v1/chat/completions");
+    assert.equal(logs[1]?.cache, "miss");
+    assert.equal(logs[1]?.mode, "new");
+    assert.equal(logs[1]?.toolCalls, 1);
+
+    assert.equal(logs[2]?.path, "/openai/v1/chat/completions");
+    assert.equal(logs[2]?.cache, "hit");
+    assert.equal(logs[2]?.mode, "reuse");
+    assert.equal(logs[2]?.toolCalls, 0);
+
+    assert.equal(logs[3]?.status, 401);
+    assert.equal(logs[3]?.errorCode, "UNAUTHORIZED");
+
+    for (const entry of logs) {
+      const formatted = formatRequestLog(entry);
+      assert.ok(!formatted.includes("TOP_SECRET_PROMPT_STRING"));
+      assert.ok(!formatted.includes("TOP_SECRET_BEARER_TOKEN"));
+      assert.ok(!formatted.includes(bridge.token));
+    }
   });
 });

@@ -8,6 +8,7 @@ import {
   pruneSchema,
   renderPromptForTurn,
   resolveGeminiModelSpec,
+  serializeToolCatalog,
 } from "../src/proxy/tool-bridge.js";
 import type { BridgeTurnArgs, CanonicalRequest, CanonicalTool } from "../src/proxy/types.js";
 
@@ -484,5 +485,90 @@ describe("tool-bridge", () => {
       (err: unknown) => err instanceof BridgeError && err.code === "INVALID_REQUEST",
     );
     assert.equal(runnerCalled, false);
+  });
+
+  it("compacts the tool catalog and caps descriptions when large while preserving schema structure", () => {
+    const compactSmall = serializeToolCatalog(SAMPLE_TOOLS);
+    assert.ok(!compactSmall.includes('\n  "'));
+    assert.equal(JSON.parse(compactSmall).length, 2);
+
+    const longDesc = "Detailed explanation. ".repeat(70); // > 1,500 chars
+    const bigTools: CanonicalTool[] = Array.from({ length: 25 }, (_, i) => ({
+      name: `tool_${i}`,
+      description: `${longDesc} Tool ${i}.`,
+      parameters: {
+        type: "object",
+        required: ["target"],
+        $defs: {
+          mode: { type: "string", const: "strict", description: longDesc },
+        },
+        properties: {
+          target: {
+            description: `${longDesc} Target path.`,
+            anyOf: [{ type: "string" }, { type: "null" }],
+          },
+          format: {
+            type: "string",
+            enum: ["json", "yaml"],
+            description: `${longDesc} Format choice.`,
+          },
+          mode: {
+            $ref: "#/$defs/mode",
+            description: `${longDesc} Mode ref.`,
+          },
+        },
+      },
+    }));
+
+    const serialized = serializeToolCatalog(bigTools);
+    assert.ok(
+      serialized.length <= 24_000,
+      `Expected compact catalog <= 24000 chars, got ${serialized.length}`,
+    );
+    const parsed = JSON.parse(serialized) as Array<{
+      name: string;
+      description?: string;
+      parameters: {
+        required: string[];
+        $defs: { mode: { type: string; const: string; description?: string } };
+        properties: {
+          target: { anyOf: Array<{ type: string }>; description?: string };
+          format: { enum: string[]; description?: string };
+          mode: { $ref: string; description?: string };
+        };
+      };
+    }>;
+    assert.equal(parsed.length, 25);
+    for (let i = 0; i < 25; i += 1) {
+      const entry = parsed[i]!;
+      assert.equal(entry.name, `tool_${i}`);
+      assert.ok((entry.description ?? "").length <= 320);
+      assert.deepEqual(entry.parameters.required, ["target"]);
+      assert.equal(entry.parameters.$defs.mode.type, "string");
+      assert.equal(entry.parameters.$defs.mode.const, "strict");
+      assert.ok((entry.parameters.$defs.mode.description ?? "").length <= 320);
+      assert.deepEqual(entry.parameters.properties.target.anyOf, [
+        { type: "string" },
+        { type: "null" },
+      ]);
+      assert.ok((entry.parameters.properties.target.description ?? "").length <= 320);
+      assert.deepEqual(entry.parameters.properties.format.enum, ["json", "yaml"]);
+      assert.equal(entry.parameters.properties.mode.$ref, "#/$defs/mode");
+    }
+
+    const rendered = renderPromptForTurn(
+      {
+        requestedModel: "Neon",
+        messages: [{ role: "user", text: "Pick a tool" }],
+        tools: bigTools,
+        toolChoice: "auto",
+        stream: false,
+      },
+      "Neon:(default)",
+      new ThreadCache(),
+    );
+    assert.ok(rendered.prompt.includes("## Tool Calling Protocol"));
+    assert.ok(rendered.prompt.includes('"tool_24"'));
+    assert.ok(!rendered.prompt.includes('\n  "name": "tool_0"'));
   });
 });

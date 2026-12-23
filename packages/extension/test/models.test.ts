@@ -626,4 +626,30 @@ describe("models and thinking level picker", () => {
     assert.ok(snap.htmlExcerpt.includes("toolbar-visible"));
     assert.ok(!snap.htmlExcerpt.includes("Sidebar conversation entry"));
   });
+
+  it("redacts contenteditable drafts in diagnostic snapshots while leaving contenteditable=false intact", () => {
+    const dom = new JSDOM(`
+      <!doctype html>
+      <html>
+        <body>
+          <main>
+            <input-area-v2>
+              <rich-textarea>
+                <div class="ql-editor" contenteditable="true"><p>SECRET_DRAFT_PROMPT_XYZ</p></div>
+              </rich-textarea>
+              <div contenteditable="false">PUBLIC_LABEL_KEEP</div>
+            </input-area-v2>
+          </main>
+        </body>
+      </html>
+    `);
+    const snap = captureDiagnosticSnapshot(
+      dom.window.document,
+      "https://gemini.google.com/app",
+      "redact-draft-test",
+    );
+    assert.ok(!snap.htmlExcerpt.includes("SECRET_DRAFT_PROMPT_XYZ"));
+    assert.ok(snap.htmlExcerpt.includes('contenteditable="true">[redacted]</div>'));
+    assert.ok(snap.htmlExcerpt.includes("PUBLIC_LABEL_KEEP"));
+  });
 });

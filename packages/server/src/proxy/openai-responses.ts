@@ -14,6 +14,7 @@ import type {
   CanonicalToolCall,
   CanonicalToolChoice,
   ProxyDependencies,
+  ProxyRequestMeta,
 } from "./types.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -242,15 +243,22 @@ export async function handleOpenAiResponses(
   res: http.ServerResponse,
   deps: ProxyDependencies,
   signal?: AbortSignal,
+  meta?: ProxyRequestMeta,
 ): Promise<void> {
   let canonical: CanonicalRequest;
   try {
     canonical = parseResponsesRequest(rawBody);
+    if (meta) {
+      meta.stream = canonical.stream;
+    }
   } catch (err) {
     const bridgeErr =
       err instanceof BridgeError
         ? err
         : new BridgeError("INVALID_REQUEST", err instanceof Error ? err.message : String(err));
+    if (meta) {
+      meta.errorCode = bridgeErr.code;
+    }
     sendOpenAiError(res, bridgeErr);
     return;
   }
@@ -304,6 +312,13 @@ export async function handleOpenAiResponses(
       maxPromptChars: deps.maxPromptChars,
       threadCache: deps.threadCache,
     });
+    if (meta) {
+      meta.mode = prepared.rendered.mode;
+      meta.cache = prepared.rendered.mode === "reuse" ? "hit" : "miss";
+      meta.promptChars = prepared.rendered.prompt.length;
+      meta.model = prepared.modelSpec.model;
+      meta.thinkingLevel = prepared.modelSpec.thinkingLevel;
+    }
     if (deps.isExtensionConnected && !deps.isExtensionConnected()) {
       throw new BridgeError(
         "EXTENSION_DISCONNECTED",
@@ -358,6 +373,10 @@ export async function handleOpenAiResponses(
             }
           : undefined,
     });
+    if (meta) {
+      meta.model = result.model;
+      meta.toolCalls = result.toolCalls.length;
+    }
 
     const outputItems: Array<Record<string, unknown>> = [];
     const msgItemId = liveMsgItemId ?? `msg_${crypto.randomBytes(6).toString("hex")}`;
@@ -491,6 +510,9 @@ export async function handleOpenAiResponses(
       err instanceof BridgeError
         ? err
         : new BridgeError("INTERNAL_ERROR", err instanceof Error ? err.message : String(err));
+    if (meta) {
+      meta.errorCode = bridgeErr.code;
+    }
     if (sseStarted) {
       sendEvent("response.failed", {
         response: buildResponseObject({

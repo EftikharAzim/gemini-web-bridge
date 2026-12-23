@@ -14,9 +14,11 @@ import {
 } from "@gemini-web-bridge/shared";
 import type {
   BridgeStatus,
+  ConversationMode,
   ErrorResponse,
   PromptResult,
   PromptStreamEvent,
+  ThinkingLevel,
 } from "@gemini-web-bridge/shared";
 import {
   formatHostForUrl,
@@ -26,8 +28,102 @@ import {
 import { verifyBearerToken, verifyRequestToken } from "./auth.js";
 import { saveDiagnosticSnapshot } from "./diagnostics.js";
 import { createProxyRouter, sendAnthropicError, sendOpenAiError } from "./proxy/index.js";
+import type { ProxyRequestMeta } from "./proxy/index.js";
 import { SerialQueue } from "./queue.js";
 import { ExtensionHub } from "./ws-hub.js";
+
+const HIGH_THINKING_FIRST_TOKEN_TIMEOUT_MS = 60_000;
+const MAX_FIRST_TOKEN_TIMEOUT_MS = 600_000;
+const MAX_TOTAL_TIMEOUT_MS = 1_800_000;
+
+export interface RequestLogEntry {
+  timestamp: string;
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+  mode?: ConversationMode;
+  cache?: "hit" | "miss";
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+  promptChars?: number;
+  stream?: boolean;
+  toolCalls?: number;
+  errorCode?: string;
+}
+
+function sanitizeLogValue(value: string): string {
+  const cleaned = value.replace(/[\r\n\t]+/g, " ").trim().slice(0, 64);
+  if (!cleaned) {
+    return "-";
+  }
+  return /\s/.test(cleaned) ? JSON.stringify(cleaned) : cleaned;
+}
+
+export function formatRequestLog(entry: RequestLogEntry): string {
+  const parts = [
+    `[${entry.timestamp}]`,
+    "[req]",
+    entry.method,
+    entry.path,
+    `status=${entry.status}`,
+  ];
+  if (entry.mode) {
+    parts.push(`mode=${entry.mode}`);
+  }
+  if (entry.cache) {
+    parts.push(`cache=${entry.cache}`);
+  }
+  if (entry.model) {
+    parts.push(`model=${sanitizeLogValue(entry.model)}`);
+  }
+  if (entry.thinkingLevel) {
+    parts.push(`thinking=${entry.thinkingLevel}`);
+  }
+  if (entry.promptChars !== undefined) {
+    parts.push(`promptChars=${entry.promptChars}`);
+  }
+  if (entry.stream !== undefined) {
+    parts.push(`stream=${entry.stream ? 1 : 0}`);
+  }
+  if (entry.toolCalls !== undefined) {
+    parts.push(`toolCalls=${entry.toolCalls}`);
+  }
+  if (entry.errorCode) {
+    parts.push(`errorCode=${sanitizeLogValue(entry.errorCode)}`);
+  }
+  parts.push(`ms=${entry.durationMs}`);
+  return parts.join(" ");
+}
+
+function parseBoundedPositiveInt(raw: string | undefined, max: number): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/.test(trimmed)) {
+    return undefined;
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    return undefined;
+  }
+  return Math.min(value, max);
+}
+
+function parseBoolEnv(raw: string | undefined, defaultValue: boolean): boolean {
+  if (raw === undefined || raw.trim() === "") {
+    return defaultValue;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "0" || normalized === "false" || normalized === "no") {
+    return false;
+  }
+  return defaultValue;
+}
 
 export interface BridgeServerOptions {
   host?: string;
@@ -35,6 +131,7 @@ export interface BridgeServerOptions {
   token?: string;
   homeDir?: string;
   diagnosticsDir?: string;
+  env?: NodeJS.ProcessEnv;
   allowTestOrigin?: boolean;
   helloTimeoutMs?: number;
   maxQueueLength?: number;
@@ -42,6 +139,10 @@ export interface BridgeServerOptions {
   proxyKeepaliveMs?: number;
   proxyMaxPromptChars?: number;
   proxyDefaultModel?: string;
+  proxyFirstTokenTimeoutMs?: number;
+  proxyTotalTimeoutMs?: number;
+  logRequests?: boolean;
+  onRequestLog?: (entry: RequestLogEntry) => void;
   onShutdownRequested?: () => void;
 }
 
@@ -164,6 +265,33 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
   const host = options.host ?? DEFAULT_HOST;
   const requestedPort = options.port ?? DEFAULT_PORT;
   const startedAt = Date.now();
+  const env = options.env ?? process.env;
+  const configuredProxyFirstTokenMs =
+    typeof options.proxyFirstTokenTimeoutMs === "number" &&
+    Number.isInteger(options.proxyFirstTokenTimeoutMs) &&
+    options.proxyFirstTokenTimeoutMs > 0
+      ? Math.min(options.proxyFirstTokenTimeoutMs, MAX_FIRST_TOKEN_TIMEOUT_MS)
+      : parseBoundedPositiveInt(env.GEMINI_BRIDGE_PROXY_FIRST_TOKEN_TIMEOUT_MS, MAX_FIRST_TOKEN_TIMEOUT_MS);
+  const proxyTotalTimeoutMs =
+    typeof options.proxyTotalTimeoutMs === "number" &&
+    Number.isInteger(options.proxyTotalTimeoutMs) &&
+    options.proxyTotalTimeoutMs > 0
+      ? Math.min(options.proxyTotalTimeoutMs, MAX_TOTAL_TIMEOUT_MS)
+      : (parseBoundedPositiveInt(env.GEMINI_BRIDGE_PROXY_TIMEOUT_MS, MAX_TOTAL_TIMEOUT_MS) ??
+        DEFAULT_TOTAL_TIMEOUT_MS);
+  const shouldConsoleLog =
+    options.logRequests ?? parseBoolEnv(env.GEMINI_BRIDGE_LOG_REQUESTS, false);
+
+  const emitRequestLog = (entry: RequestLogEntry): void => {
+    try {
+      options.onRequestLog?.(entry);
+      if (shouldConsoleLog) {
+        console.log(formatRequestLog(entry));
+      }
+    } catch {
+      // Never let logging failures break HTTP responses.
+    }
+  };
 
   const tokenInfo = options.token
     ? {
@@ -204,6 +332,7 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
   const proxyRouter = createProxyRouter({
     readJsonBody: (req) => readJsonBody(req, MAX_REQUEST_BODY_BYTES),
     isExtensionConnected: () => hub.connected,
+    env,
     defaultModel: options.proxyDefaultModel,
     keepaliveMs: options.proxyKeepaliveMs,
     maxPromptChars: options.proxyMaxPromptChars,
@@ -213,6 +342,12 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
     },
     runTurn: (args) => {
       const requestId = crypto.randomUUID();
+      const baseFirstTokenMs =
+        configuredProxyFirstTokenMs ??
+        (args.thinkingLevel === "high"
+          ? Math.max(DEFAULT_FIRST_TOKEN_TIMEOUT_MS, HIGH_THINKING_FIRST_TOKEN_TIMEOUT_MS)
+          : DEFAULT_FIRST_TOKEN_TIMEOUT_MS);
+      const firstTokenTimeoutMs = Math.min(baseFirstTokenMs, proxyTotalTimeoutMs);
       return queue.enqueue(
         requestId,
         ({ signal }) =>
@@ -225,8 +360,8 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
               ...(args.model ? { model: args.model } : {}),
               ...(args.thinkingLevel ? { thinkingLevel: args.thinkingLevel } : {}),
               ...(args.stream ? { stream: true } : {}),
-              firstTokenTimeoutMs: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
-              totalTimeoutMs: DEFAULT_TOTAL_TIMEOUT_MS,
+              firstTokenTimeoutMs,
+              totalTimeoutMs: proxyTotalTimeoutMs,
               settleMs: DEFAULT_SETTLE_MS,
             },
             {
@@ -240,6 +375,7 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
   });
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const requestStartedAt = Date.now();
     const method = (req.method ?? "GET").toUpperCase();
     let parsedUrl: URL;
     try {
@@ -257,16 +393,29 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
 
     if (proxyRouter.canHandle(pathname)) {
       const isAnthropic = pathname.startsWith("/anthropic/");
-      if (!verifyRequestToken(req.headers, tokenInfo.token, isAnthropic)) {
-        const authErr = new BridgeError("UNAUTHORIZED", "Missing or invalid bridge token.");
-        if (isAnthropic) {
-          sendAnthropicError(res, authErr);
-        } else {
-          sendOpenAiError(res, authErr);
+      const proxyMeta: ProxyRequestMeta = {};
+      try {
+        if (!verifyRequestToken(req.headers, tokenInfo.token, isAnthropic)) {
+          proxyMeta.errorCode = "UNAUTHORIZED";
+          const authErr = new BridgeError("UNAUTHORIZED", "Missing or invalid bridge token.");
+          if (isAnthropic) {
+            sendAnthropicError(res, authErr);
+          } else {
+            sendOpenAiError(res, authErr);
+          }
+          return;
         }
-        return;
+        await proxyRouter.handle(req, res, parsedUrl, proxyMeta);
+      } finally {
+        emitRequestLog({
+          timestamp: new Date().toISOString(),
+          method,
+          path: pathname,
+          status: res.statusCode,
+          durationMs: Date.now() - requestStartedAt,
+          ...proxyMeta,
+        });
       }
-      await proxyRouter.handle(req, res, parsedUrl);
       return;
     }
 
@@ -286,6 +435,7 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
     if (method === "POST" && pathname === "/v1/check-ui") {
       const requestId = crypto.randomUUID();
       const abortController = new AbortController();
+      let errorCode: string | undefined;
       const onClose = () => {
         if (!res.writableEnded) {
           abortController.abort();
@@ -314,9 +464,18 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
             : new BridgeError("INTERNAL_ERROR", err instanceof Error ? err.message : String(err), {
                 requestId,
               });
+        errorCode = bridgeErr.code;
         sendError(res, bridgeErr);
       } finally {
         res.off("close", onClose);
+        emitRequestLog({
+          timestamp: new Date().toISOString(),
+          method,
+          path: pathname,
+          status: res.statusCode,
+          durationMs: Date.now() - requestStartedAt,
+          ...(errorCode ? { errorCode } : {}),
+        });
       }
       return;
     }
@@ -324,6 +483,7 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
     if (method === "GET" && pathname === "/v1/models") {
       const requestId = crypto.randomUUID();
       const abortController = new AbortController();
+      let errorCode: string | undefined;
       const onClose = () => {
         if (!res.writableEnded) {
           abortController.abort();
@@ -344,9 +504,18 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
             : new BridgeError("INTERNAL_ERROR", err instanceof Error ? err.message : String(err), {
                 requestId,
               });
+        errorCode = bridgeErr.code;
         sendError(res, bridgeErr);
       } finally {
         res.off("close", onClose);
+        emitRequestLog({
+          timestamp: new Date().toISOString(),
+          method,
+          path: pathname,
+          status: res.statusCode,
+          durationMs: Date.now() - requestStartedAt,
+          ...(errorCode ? { errorCode } : {}),
+        });
       }
       return;
     }
@@ -365,9 +534,9 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
 
     if (method === "POST" && pathname === "/v1/prompt") {
       const requestId = crypto.randomUUID();
-      const requestStartedAt = Date.now();
       const abortController = new AbortController();
       let streamStarted = false;
+      const promptLog: ProxyRequestMeta = {};
 
       const writeEvent = (event: PromptStreamEvent) => {
         if (!res.writableEnded && !res.destroyed) {
@@ -387,12 +556,18 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
         const rawBody = await readJsonBody(req, MAX_REQUEST_BODY_BYTES);
         const validated = validatePromptRequest(rawBody);
         if (!validated.ok) {
+          promptLog.errorCode = "INVALID_REQUEST";
           sendError(res, new BridgeError("INVALID_REQUEST", validated.error, { requestId }));
           return;
         }
 
         const promptReq = validated.value;
         const wantStream = promptReq.stream === true || parsedUrl.searchParams.get("stream") === "1";
+        promptLog.mode = promptReq.mode;
+        promptLog.model = promptReq.model;
+        promptLog.thinkingLevel = promptReq.thinkingLevel;
+        promptLog.promptChars = promptReq.prompt.length;
+        promptLog.stream = wantStream;
 
         if (wantStream) {
           streamStarted = true;
@@ -461,6 +636,9 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
           abortController.signal,
         );
 
+        promptLog.model = result.model ?? promptLog.model;
+        promptLog.thinkingLevel = result.thinkingLevel ?? promptLog.thinkingLevel;
+
         if (wantStream) {
           writeEvent({ type: "result", result });
           res.end();
@@ -474,6 +652,7 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
             : new BridgeError("INTERNAL_ERROR", err instanceof Error ? err.message : String(err), {
                 requestId,
               });
+        promptLog.errorCode = bridgeErr.code;
         if (streamStarted) {
           writeEvent({ type: "error", error: bridgeErr.toJSON() });
           if (!res.writableEnded) {
@@ -484,6 +663,14 @@ export function createBridgeServer(options: BridgeServerOptions = {}): BridgeSer
         }
       } finally {
         res.off("close", onClose);
+        emitRequestLog({
+          timestamp: new Date().toISOString(),
+          method,
+          path: pathname,
+          status: res.statusCode,
+          durationMs: Date.now() - requestStartedAt,
+          ...promptLog,
+        });
       }
       return;
     }

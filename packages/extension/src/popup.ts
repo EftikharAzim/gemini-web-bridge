@@ -15,6 +15,7 @@ const errorBoxEl = document.getElementById("error-box") as HTMLElement;
 const serverUrlInput = document.getElementById("server-url") as HTMLInputElement;
 const tokenInput = document.getElementById("token") as HTMLInputElement;
 const saveBtn = document.getElementById("save-btn") as HTMLButtonElement;
+const reconnectBtn = document.getElementById("reconnect-btn") as HTMLButtonElement;
 const checkBtn = document.getElementById("check-btn") as HTMLButtonElement;
 const checkOutputEl = document.getElementById("check-output") as HTMLElement;
 const metaEl = document.getElementById("meta") as HTMLElement;
@@ -102,6 +103,19 @@ saveBtn.addEventListener("click", () => {
       await refreshState(false);
     } finally {
       saveBtn.disabled = false;
+    }
+  })();
+});
+
+reconnectBtn.addEventListener("click", () => {
+  void (async () => {
+    reconnectBtn.disabled = true;
+    try {
+      await chrome.runtime.sendMessage({ type: "RECONNECT" });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await refreshState(false);
+    } finally {
+      reconnectBtn.disabled = false;
     }
   })();
 });

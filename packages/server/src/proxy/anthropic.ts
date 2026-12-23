@@ -17,6 +17,7 @@ import type {
   CanonicalToolChoice,
   CanonicalToolResult,
   ProxyDependencies,
+  ProxyRequestMeta,
 } from "./types.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -225,7 +226,11 @@ function parseAnthropicPayload(
   };
 }
 
-export function handleAnthropicCountTokens(rawBody: unknown, res: http.ServerResponse): void {
+export function handleAnthropicCountTokens(
+  rawBody: unknown,
+  res: http.ServerResponse,
+  meta?: ProxyRequestMeta,
+): void {
   try {
     const canonical = parseAnthropicPayload(rawBody, false);
     const inputTokens = estimateRequestTokens(canonical);
@@ -241,6 +246,9 @@ export function handleAnthropicCountTokens(rawBody: unknown, res: http.ServerRes
       err instanceof BridgeError
         ? err
         : new BridgeError("INVALID_REQUEST", err instanceof Error ? err.message : String(err));
+    if (meta) {
+      meta.errorCode = bridgeErr.code;
+    }
     sendAnthropicError(res, bridgeErr);
   }
 }
@@ -250,15 +258,22 @@ export async function handleAnthropicMessages(
   res: http.ServerResponse,
   deps: ProxyDependencies,
   signal?: AbortSignal,
+  meta?: ProxyRequestMeta,
 ): Promise<void> {
   let canonical: CanonicalRequest;
   try {
     canonical = parseAnthropicPayload(rawBody, true);
+    if (meta) {
+      meta.stream = canonical.stream;
+    }
   } catch (err) {
     const bridgeErr =
       err instanceof BridgeError
         ? err
         : new BridgeError("INVALID_REQUEST", err instanceof Error ? err.message : String(err));
+    if (meta) {
+      meta.errorCode = bridgeErr.code;
+    }
     sendAnthropicError(res, bridgeErr);
     return;
   }
@@ -285,6 +300,13 @@ export async function handleAnthropicMessages(
       maxPromptChars: deps.maxPromptChars,
       threadCache: deps.threadCache,
     });
+    if (meta) {
+      meta.mode = prepared.rendered.mode;
+      meta.cache = prepared.rendered.mode === "reuse" ? "hit" : "miss";
+      meta.promptChars = prepared.rendered.prompt.length;
+      meta.model = prepared.modelSpec.model;
+      meta.thinkingLevel = prepared.modelSpec.thinkingLevel;
+    }
     if (deps.isExtensionConnected && !deps.isExtensionConnected()) {
       throw new BridgeError(
         "EXTENSION_DISCONNECTED",
@@ -347,6 +369,10 @@ export async function handleAnthropicMessages(
             }
           : undefined,
     });
+    if (meta) {
+      meta.model = result.model;
+      meta.toolCalls = result.toolCalls.length;
+    }
 
     const stopReason = result.stopReason === "tool_calls" ? "tool_use" : "end_turn";
     const contentBlocks: Array<Record<string, unknown>> = [];
@@ -451,6 +477,9 @@ export async function handleAnthropicMessages(
       err instanceof BridgeError
         ? err
         : new BridgeError("INTERNAL_ERROR", err instanceof Error ? err.message : String(err));
+    if (meta) {
+      meta.errorCode = bridgeErr.code;
+    }
     if (sseStarted) {
       sendEvent("error", {
         type: "error",

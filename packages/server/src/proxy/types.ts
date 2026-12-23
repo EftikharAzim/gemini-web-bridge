@@ -99,3 +99,14 @@ export interface ThreadCacheLike {
   invalidate(hash: string): void;
   invalidateConversation?(conversationId: string): void;
 }
+
+export interface ProxyRequestMeta {
+  mode?: ConversationMode;
+  cache?: "hit" | "miss";
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+  promptChars?: number;
+  stream?: boolean;
+  toolCalls?: number;
+  errorCode?: string;
+}

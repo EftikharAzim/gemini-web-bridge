@@ -450,17 +450,37 @@ export function checkSelectors(doc: Document): SelectorCheckItem[] {
   return results;
 }
 
+function isContentEditableElement(el: Element): boolean {
+  if (!el.hasAttribute("contenteditable")) {
+    return false;
+  }
+  const value = (el.getAttribute("contenteditable") ?? "").trim().toLowerCase();
+  return value === "" || value === "true" || value === "plaintext-only";
+}
+
+function redactElementIfSensitive(el: Element): void {
+  const tag = el.tagName.toLowerCase();
+  if (tag === "input" || tag === "textarea") {
+    el.removeAttribute("value");
+    if (tag === "textarea") {
+      el.textContent = "[redacted]";
+    }
+    return;
+  }
+  if (isContentEditableElement(el)) {
+    el.textContent = "[redacted]";
+  }
+}
+
 function sanitizeNodeHtml(node: Element): string {
   const clone = node.cloneNode(true) as Element;
   for (const noisy of clone.querySelectorAll("script, style, noscript, svg path")) {
     noisy.remove();
   }
-  // Redact any value attributes on inputs so user drafts/tokens aren't captured unnecessarily.
-  for (const input of clone.querySelectorAll("input, textarea")) {
-    input.removeAttribute("value");
-    if (input.tagName.toLowerCase() === "textarea") {
-      input.textContent = "[redacted]";
-    }
+  // Redact input values, textareas, and contenteditable drafts so unsent prompts/code are never saved.
+  redactElementIfSensitive(clone);
+  for (const sensitive of clone.querySelectorAll("input, textarea, [contenteditable]")) {
+    redactElementIfSensitive(sensitive);
   }
   return clone.outerHTML;
 }
